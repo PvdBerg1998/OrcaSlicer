@@ -1446,6 +1446,12 @@ void PrintObject::slice_volumes()
     InterlockingGenerator::generate_interlocking_structure(this, [print]() { print->throw_if_canceled(); });
     m_print->throw_if_canceled();
 
+    this->apply_slice_compensation();
+}
+
+void PrintObject::apply_slice_compensation()
+{
+    const Print *print = this->print();
     BOOST_LOG_TRIVIAL(debug) << "Slicing volumes - make_slices in parallel - begin";
     {
         const bool drop_xy_compensation = mm_painting_applies || fuzzy_painting_applies;
