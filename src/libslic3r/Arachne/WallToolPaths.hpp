@@ -43,6 +43,8 @@ public:
 
 WallToolPathsParams make_paths_params(const int layer_id, const PrintObjectConfig &print_object_config, const PrintConfig &print_config);
 
+Polygons walls_footprint(const VariableWidthLines &walls);
+
 class WallToolPaths
 {
 public:
@@ -88,6 +90,7 @@ public:
      * \return The inner contour of the generated walls.
      */
     const Polygons& getInnerContour();
+    Polygons single_wall_infill_fallback();
 
     /*!
      * Removes empty paths from the toolpaths
@@ -114,7 +117,7 @@ protected:
      *
      * Works on both toolpaths and inner contours simultaneously.
      */
-    static void stitchToolPaths(std::vector<VariableWidthLines> &toolpaths, coord_t bead_width_x);
+    static void stitchToolPaths(std::vector<VariableWidthLines> &toolpaths, coord_t bead_width_x, const Polygons &outline);
 
     /*!
      * Remove polylines shorter than half the smallest line width along that polyline.

@@ -268,12 +268,16 @@ void ExPolygon::simplify(double tolerance, ExPolygons* expolygons) const
 
 void ExPolygon::medial_axis(double min_width, double max_width, ThickPolylines* polylines) const
 {
-    // init helper object
+    medial_axis(min_width, max_width, polylines, false);
+}
+
+void ExPolygon::medial_axis(double min_width, double max_width, ThickPolylines* polylines, bool gap_fill) const
+{
     Slic3r::Geometry::MedialAxis ma(min_width, max_width, *this);
     
     // compute the Voronoi diagram and extract medial axis polylines
     ThickPolylines pp;
-    ma.build(&pp);
+    ma.build(&pp, gap_fill);
     
     /*
     SVG svg("medial_axis.svg");

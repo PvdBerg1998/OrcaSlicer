@@ -11,6 +11,7 @@ namespace Slic3r {
 class FillConcentricInternal : public Fill
 {
 public:
+    static bool fill_uncovered(const ExPolygons &material, const ExPolygons &covered, const Flow &flow, ExtrusionEntitiesPtr &out);
     ~FillConcentricInternal() override = default;
     void fill_surface_extrusion(const Surface *surface, const FillParams &params, ExtrusionEntitiesPtr &out) override;
     bool is_self_crossing() override { return false; }

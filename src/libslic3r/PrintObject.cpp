@@ -952,16 +952,23 @@ void PrintObject::infill()
         m_print->set_status(35, L("Generating infill toolpath"));
 
         BOOST_LOG_TRIVIAL(debug) << "Filling layers in parallel - start";
+        std::vector<unsigned char> incomplete(m_layers.size(), 0);
         tbb::parallel_for(
             tbb::blocked_range<size_t>(0, m_layers.size()),
-            [this](const tbb::blocked_range<size_t>& range) {
+            [this, &incomplete](const tbb::blocked_range<size_t>& range) {
                 for (size_t layer_idx = range.begin(); layer_idx < range.end(); ++ layer_idx) {
                     m_print->throw_if_canceled();
-                    m_layers[layer_idx]->make_fills(&m_adaptive_fill_octrees, this->m_lightning_generator.get());
+                    if (!m_layers[layer_idx]->make_fills(&m_adaptive_fill_octrees, this->m_lightning_generator.get()))
+                        incomplete[layer_idx] = 1;
                 }
             }
         );
         m_print->throw_if_canceled();
+        const auto first = std::find(incomplete.begin(), incomplete.end(), 1);
+        if (first != incomplete.end())
+            this->active_step_add_warning(PrintStateBase::WarningLevel::NON_CRITICAL,
+                (boost::format(L("Dense infill has unrepaired gaps on %1% layer(s), starting at Z = %2% mm."))
+                 % std::count(first, incomplete.end(), 1) % m_layers[first - incomplete.begin()]->print_z).str());
         BOOST_LOG_TRIVIAL(debug) << "Filling layers in parallel - end";
         /*  we could free memory now, but this would make this step not idempotent
         ### $_->fill_surfaces->clear for map @{$_->regions}, @{$object->layers};
@@ -1628,6 +1635,7 @@ bool PrintObject::invalidate_state_by_config_options(
             }
         } else if (
                opt_key == "wall_loops"
+            || opt_key == "dense_infill_from_walls"
             || opt_key == "alternate_extra_wall"
             || opt_key == "top_one_wall_type"
             || opt_key == "min_width_top_surface"

@@ -164,6 +164,7 @@ bool Layer::is_perimeter_compatible(const Print& print, const PrintRegion& a, co
 
         return config.outer_wall_filament_id       == other_config.outer_wall_filament_id
 		&& config.inner_wall_filament_id       == other_config.inner_wall_filament_id
+        && uses_dense_wall_coverage(config) == uses_dense_wall_coverage(other_config)
 		&& config.wall_loops                  == other_config.wall_loops
 		&& config.wall_sequence               == other_config.wall_sequence
 		&& config.is_infill_first             == other_config.is_infill_first
