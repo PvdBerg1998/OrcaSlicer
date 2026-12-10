@@ -2701,3 +2701,48 @@ TEST_CASE("Gap fill of a fill that keeps its order prints after the extrusions i
     REQUIRE(gap_fills > 0);
     CHECK(before == 0);
 }
+
+TEST_CASE("Wall-derived infill preserves dense and sparse block interiors", "[Fill][VoxelToolpaths]")
+{
+    const char *walls = GENERATE("1", "3");
+    const bool dense = GENERATE(false, true);
+    const char *pattern = GENERATE("goldenangle", "concentric", "rectilinear", "monotonic");
+    std::map<int, double> baseline_volume;
+    const bool island_recovery = GENERATE(false, true);
+    for (bool recover : {false, true}) {
+        CAPTURE(walls, dense, pattern, island_recovery, recover);
+        Print print;
+        Test::init_and_process_print({make_cube(16, 16, 2)}, print, {
+            {"wall_generator","arachne"}, {"wall_loops",walls}, {"dense_infill_from_walls",recover ? "1" : "0"},
+            {"fill_unprintable_islands",island_recovery ? "1" : "0"}, {"layer_height","0.2"}, {"initial_layer_print_height","0.2"},
+            {"sparse_infill_density",dense ? "100%" : "20%"}, {"sparse_infill_pattern","rectilinear"},
+            {"internal_solid_infill_pattern",pattern}, {"infill_combination","0"},
+            {"bottom_shell_layers","0"}, {"top_shell_layers","0"}
+        });
+        REQUIRE(print.objects().size() == 1);
+        const auto *object = print.objects().front();
+        REQUIRE(object->layers().size() > 5);
+        CHECK(object->step_state_with_warnings(posInfill).warnings.empty());
+        for (const int index : {3, 5}) {
+            const auto *layer = object->get_layer(index);
+            REQUIRE(layer->regions().size() == 1);
+            const auto *region = layer->regions().front();
+            CHECK(uses_dense_wall_coverage(region->region().config()) == (recover && dense));
+            const auto core = offset_ex(to_expolygons(region->slices.surfaces), -scale_(2.0));
+            REQUIRE_FALSE(core.empty());
+            const auto filled = intersection_ex(core, union_ex(region->fills.polygons_covered_by_width()));
+            const double fraction = area(filled) / area(core);
+            if (dense)
+                CHECK(fraction > 0.95);
+            else {
+                CHECK(fraction > 0.1);
+                CHECK(fraction < 0.4);
+            }
+            const double volume = region->fills.total_volume();
+            if (!recover)
+                baseline_volume[index] = volume;
+            else if (!dense)
+                CHECK(std::abs(volume - baseline_volume.at(index)) <= 0.01 * baseline_volume.at(index));
+        }
+    }
+}

@@ -1274,6 +1274,9 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, in
     for (auto el : {"wall_transition_length", "wall_transition_filter_deviation", "wall_transition_angle", "min_feature_size", "min_length_factor",
         "min_bead_width", "wall_distribution_count", "initial_layer_min_bead_width", "wall_maximum_resolution", "wall_maximum_deviation"})
         toggle_line(el, have_arachne, -1, _L("Select the Arachne wall generator to use this setting."));
+    toggle_field("dense_infill_from_walls", have_arachne && !has_spiral_vase && !has_top_shell_layers &&
+                 !has_bottom_shell && config->opt_int("wall_loops") > 0 && config->option<ConfigOptionPercent>("sparse_infill_density")->value == 100.,
+                 -1, _L("Use 100% infill, one or more Arachne wall loops and zero top and bottom shell layers."));
     toggle_field("detect_thin_wall", !have_arachne, -1, _L("Thin wall detection is unavailable with the Arachne wall generator."));
     toggle_field("fill_unprintable_islands", !has_spiral_vase, -1,
                  _L("Disable spiral vase mode to fill unprintable material islands."));

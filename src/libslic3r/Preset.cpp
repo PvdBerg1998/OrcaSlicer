@@ -1257,6 +1257,7 @@ static std::vector<std::string> s_Preset_print_options{
     "separated_infills",
     "minimum_sparse_infill_area",
     "reduce_infill_retraction",
+    "dense_infill_from_walls",
     "internal_solid_infill_pattern",
     "gap_fill_target",
     "ironing_type",

@@ -3230,6 +3230,7 @@ void TabPrint::build()
         optgroup->append_single_option_line("lightning_straightening_angle", "strength_settings_patterns#lightning");
         optgroup->append_single_option_line("infill_anchor_max", "strength_settings_infill#anchor");
         optgroup->append_single_option_line("infill_anchor", "strength_settings_infill#anchor");
+        optgroup->append_single_option_line("dense_infill_from_walls");
         optgroup->append_single_option_line("internal_solid_infill_pattern", "strength_settings_infill#internal-solid-infill");
         optgroup->append_single_option_line("shifting_rectilinear_phases");
         optgroup->append_single_option_line("shifting_rectilinear_zigzag");

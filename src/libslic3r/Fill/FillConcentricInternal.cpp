@@ -13,6 +13,7 @@
 #include "libslic3r/ExtrusionEntityCollection.hpp"
 
 #include "FillConcentricInternal.hpp"
+#include "FillConcentric.hpp"
 #include <cassert>
 #include <cstddef>
 #include <algorithm>
@@ -27,14 +28,12 @@ namespace Slic3r { class Surface; }
 
 namespace Slic3r {
 
-void FillConcentricInternal::fill_surface_extrusion(const Surface* surface, const FillParams& params, ExtrusionEntitiesPtr& out)
+static void concentric_extrusions(const ExPolygons &areas, const FillParams &params, double nozzle, double spacing,
+                                  coord_t loop_clipping, ExtrusionEntitiesPtr &out)
 {
-    assert(this->print_config != nullptr && this->print_object_config != nullptr);
-
     ThickPolylines thick_polylines_out;
 
-    for (size_t i = 0; i < this->no_overlap_expolygons.size(); ++i) {
-        ExPolygon &expolygon = this->no_overlap_expolygons[i];
+    for (const ExPolygon &expolygon : areas) {
 
         // no rotation is supported for this infill pattern
         Point   bbox_size = expolygon.contour.bounding_box().size();
@@ -43,18 +42,19 @@ void FillConcentricInternal::fill_surface_extrusion(const Surface* surface, cons
         coord_t                loops_count = std::max(bbox_size.x(), bbox_size.y()) / min_spacing + 1;
         Polygons               polygons = to_polygons(expolygon);
 
-        double min_nozzle_diameter = *std::min_element(print_config->nozzle_diameter.values.begin(), print_config->nozzle_diameter.values.end());
         Arachne::WallToolPathsParams input_params;
-        input_params.min_bead_width = 0.85 * min_nozzle_diameter;
-        input_params.min_feature_size = 0.25 * min_nozzle_diameter;
+        input_params.min_bead_width = 0.85 * nozzle;
+        input_params.min_feature_size = 0.25 * nozzle;
         input_params.wall_transition_length = 0.4;
         input_params.wall_transition_angle = 10;
-        input_params.wall_transition_filter_deviation = 0.25 * min_nozzle_diameter;
+        input_params.wall_transition_filter_deviation = 0.25 * nozzle;
         input_params.wall_distribution_count = 1;
 
-        Arachne::WallToolPaths wallToolPaths(polygons, min_spacing, min_spacing, loops_count, 0, params.layer_height, input_params);
-
-        std::vector<Arachne::VariableWidthLines>    loops = wallToolPaths.getToolPaths();
+        auto loops = circular_fill_loops(polygons, min_spacing, scaled<coord_t>(input_params.min_bead_width));
+        if (loops.empty()) {
+            Arachne::WallToolPaths wallToolPaths(polygons, min_spacing, min_spacing, loops_count, 0, params.layer_height, input_params);
+            loops = wallToolPaths.getToolPaths();
+        }
         std::vector<const Arachne::ExtrusionLine*> all_extrusions;
         for (Arachne::VariableWidthLines& loop : loops) {
             if (loop.empty())
@@ -86,8 +86,8 @@ void FillConcentricInternal::fill_surface_extrusion(const Surface* surface, cons
         // Keep valid paths only.
         size_t j = firts_poly_idx;
         for (size_t i = firts_poly_idx; i < thick_polylines_out.size(); ++i) {
-            thick_polylines_out[i].clip_end(this->loop_clipping);
-            if (thick_polylines_out[i].is_valid()) {
+            clip_concentric_loop(thick_polylines_out[i], loop_clipping);
+            if (thick_polylines_out[i].is_valid() && thick_polylines_out[i].length() >= 0.5 * scaled<double>(input_params.min_bead_width)) {
                 if (j < i)
                     thick_polylines_out[j] = std::move(thick_polylines_out[i]);
                 ++j;
@@ -100,10 +100,10 @@ void FillConcentricInternal::fill_surface_extrusion(const Surface* surface, cons
     }
 
     ExtrusionEntityCollection *coll_nosort = new ExtrusionEntityCollection();
-    coll_nosort->no_sort = this->no_sort(); //can be sorted inside the pass
+    coll_nosort->no_sort = true;
 
     if (!thick_polylines_out.empty()) {
-        Flow new_flow = params.flow.with_spacing(float(this->spacing));
+        Flow new_flow = params.flow.with_spacing(float(spacing));
         ExtrusionEntityCollection gap_fill;
         variable_width(thick_polylines_out, params.extrusion_role, new_flow, gap_fill.entities);
         coll_nosort->append(std::move(gap_fill.entities));
@@ -116,5 +116,44 @@ void FillConcentricInternal::fill_surface_extrusion(const Surface* surface, cons
 
 }
 
+
+void FillConcentricInternal::fill_surface_extrusion(const Surface*, const FillParams &params, ExtrusionEntitiesPtr &out)
+{
+    assert(print_config && print_object_config);
+    concentric_extrusions(no_overlap_expolygons, params, params.flow.nozzle_diameter(), spacing, loop_clipping, out);
+}
+
+bool FillConcentricInternal::fill_uncovered(const ExPolygons &material, const ExPolygons &covered, const Flow &flow, ExtrusionEntitiesPtr &out)
+{
+    // Discard inter-bead cusps. Keep islands and holes in the original material mask.
+    ExPolygons remaining = diff_ex(material, covered);
+    const double spacing = flow.scaled_spacing();
+    // Assess each contiguous omission independently. Ignore short bead-end pockets.
+    const auto significant_gaps = [spacing](const ExPolygons &gaps) {
+        ExPolygons opened = opening_ex(gaps, 0.5 * spacing);
+        const double min_area = 8 * spacing * spacing;
+        opened.erase(std::remove_if(opened.begin(), opened.end(), [min_area](const ExPolygon &gap) {
+            return gap.area() < min_area;
+        }), opened.end());
+        return opened;
+    };
+    ExPolygons printable = significant_gaps(remaining);
+    FillParams params;
+    params.flow = flow;
+    params.layer_height = flow.height();
+    params.extrusion_role = erSolidInfill;
+    for (int pass = 0; pass < 2 && !printable.empty(); ++pass) {
+        const size_t start = out.size();
+        concentric_extrusions(printable, params, flow.nozzle_diameter(), flow.spacing(), 0, out);
+        if (out.size() == start)
+            break;
+        Polygons deposited;
+        for (size_t i = start; i < out.size(); ++i)
+            out[i]->polygons_covered_by_width(deposited, 0.f);
+        remaining = diff_ex(remaining, union_ex(deposited));
+        printable = significant_gaps(remaining);
+    }
+    return printable.empty();
+}
 
 } // namespace Slic3r

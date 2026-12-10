@@ -2694,6 +2694,13 @@ void PrintConfigDef::init_fff_params()
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionEnum<SurfaceFillOrder>(SurfaceFillOrder::Default));
 
+    def = this->add("dense_infill_from_walls", coBool);
+    def->label = L("Derive 100% infill from walls");
+    def->category = L("Strength");
+    def->tooltip = L("Fill the material left inside each slice after subtracting the printed walls. Applies to any internal solid infill pattern with 100% density, one or more Arachne wall loops and zero top and bottom shell layers.");
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+
 	def                = this->add("internal_solid_infill_pattern", coEnum);
     def->label         = L("Internal solid infill pattern");
     def->category      = L("Strength");

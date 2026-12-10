@@ -1366,7 +1366,7 @@ void export_group_fills_to_svg(const char *path, const std::vector<SurfaceFill> 
 #endif
 
 // friend to Layer
-void Layer::make_fills(const FillAdaptive::RegionOctrees* fill_octrees, FillLightning::Generator* lightning_generator)
+bool Layer::make_fills(const FillAdaptive::RegionOctrees* fill_octrees, FillLightning::Generator* lightning_generator)
 {
 	for (LayerRegion *layerm : m_regions)
 		layerm->fills.clear();
@@ -1553,11 +1553,34 @@ void Layer::make_fills(const FillAdaptive::RegionOctrees* fill_octrees, FillLigh
 	        collection.entities.push_back(thin_fill->clone());
 	    }
 
+    // Audit fully dense regions using wall coverage against the material slices, even when
+    // perimeter generation returned no fill surface. Compatible regions may share walls.
+    bool coverage_complete = true;
+    const auto wants_coverage = [](const LayerRegion *region) {
+        const auto &cfg = region->region().config();
+        return !region->slices.empty() && uses_dense_wall_coverage(cfg) && !cfg.infill_combination.value;
+    };
+    if (object()->config().wall_generator.value == PerimeterGeneratorType::Arachne &&
+        !object()->print()->config().spiral_mode && std::any_of(m_regions.begin(), m_regions.end(), wants_coverage)) {
+        Polygons footprints;
+        for (const LayerRegion *region : m_regions) {
+            region->perimeters.polygons_covered_by_width(footprints, 0.f);
+            region->fills.polygons_covered_by_width(footprints, 0.f);
+        }
+        const ExPolygons covered = union_ex(footprints);
+        for (LayerRegion *region : m_regions)
+            if (wants_coverage(region) &&
+                !FillConcentricInternal::fill_uncovered(to_expolygons(region->slices.surfaces), covered,
+                                                       region->flow(frSolidInfill), region->fills.entities))
+                coverage_complete = false;
+    }
+
 #ifndef NDEBUG
 	for (LayerRegion *layerm : m_regions)
 	    for (size_t i = 0; i < layerm->fills.entities.size(); ++ i)
     	    assert(dynamic_cast<ExtrusionEntityCollection*>(layerm->fills.entities[i]) != nullptr);
 #endif
+    return coverage_complete;
 }
 /**
  * Generate sparse-infill polylines for anchoring/analysis purposes.

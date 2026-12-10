@@ -18,6 +18,8 @@ add_executable(${_TEST_NAME}_tests
     test_aabbindirect.cpp
     test_appconfig.cpp
     test_arachne_walls.cpp
+    test_voxel_toolpaths.cpp
+    test_dense_fill_coverage.cpp
     test_arrange.cpp
     test_assemble_list.cpp
     test_bambu_networking.cpp

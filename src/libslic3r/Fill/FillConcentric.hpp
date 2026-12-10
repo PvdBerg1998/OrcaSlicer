@@ -3,12 +3,16 @@
 
 #include "libslic3r/ExPolygon.hpp"
 #include "FillBase.hpp"
+#include "libslic3r/Arachne/utils/ExtrusionLine.hpp"
 #include <utility>
 #include "libslic3r/Polyline.hpp"
 
 namespace Slic3r { class Point; }
 
 namespace Slic3r {
+
+std::vector<Arachne::VariableWidthLines> circular_fill_loops(const Polygons &outline, coord_t spacing, coord_t min_width);
+void clip_concentric_loop(ThickPolyline &line, coord_t seam_gap);
 
 class FillConcentric : public Fill
 {

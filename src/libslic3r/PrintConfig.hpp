@@ -1475,6 +1475,7 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionEnum<InfillPattern>,  bottom_surface_pattern))
     ((ConfigOptionEnum<SurfaceFillOrder>, top_surface_fill_order))
     ((ConfigOptionEnum<SurfaceFillOrder>, bottom_surface_fill_order))
+    ((ConfigOptionBool, dense_infill_from_walls))
     ((ConfigOptionEnum<InfillPattern>, internal_solid_infill_pattern))
     ((ConfigOptionFloatOrPercent,       outer_wall_line_width))
     ((ConfigOptionFloatsNullable,       outer_wall_speed))
@@ -1653,6 +1654,12 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionFloat, zaa_min_z))
     ((ConfigOptionFloat, zaa_minimize_perimeter_height))
     )
+
+inline bool uses_dense_wall_coverage(const PrintRegionConfig &cfg)
+{
+    return cfg.dense_infill_from_walls.value && cfg.sparse_infill_density.value == 100. &&
+           cfg.wall_loops.value > 0 && cfg.top_shell_layers.value == 0 && cfg.bottom_shell_layers.value == 0;
+}
 
 PRINT_CONFIG_CLASS_DEFINE(
     MachineEnvelopeConfig,

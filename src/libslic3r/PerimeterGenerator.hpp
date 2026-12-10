@@ -83,6 +83,7 @@ namespace Slic3r {
 
 class PerimeterGenerator {
 public:
+    static ExPolygons dense_infill_region(const ExPolygon &material, const ExtrusionEntityCollection &walls);
     // Inputs:
     const SurfaceCollection     *slices;
     const LayerRegionPtrs       *compatible_regions;

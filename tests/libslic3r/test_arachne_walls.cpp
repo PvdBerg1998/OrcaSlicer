@@ -27,6 +27,12 @@
 #include "libslic3r/Arachne/BeadingStrategy/BeadingStrategy.hpp"
 #include "libslic3r/Feature/FuzzySkin/FuzzySkin.hpp"
 #include "libslic3r/Flow.hpp"
+#include "libslic3r/Fill/FillRectilinear.hpp"
+#include "libslic3r/PerimeterGenerator.hpp"
+#include "libslic3r/VariableWidth.hpp"
+#include "libslic3r/ExtrusionEntityCollection.hpp"
+#include "libslic3r/Surface.hpp"
+#include <fstream>
 #include "libslic3r/Polygon.hpp"
 #include "libslic3r/ExPolygon.hpp"
 #include "libslic3r/ClipperUtils.hpp"
@@ -498,4 +504,106 @@ TEST_CASE("Arachne generates no toolpaths from an unrepairable Voronoi diagram",
         for (const ExtrusionLine &line : lines)
             junctions += line.size();
     CHECK(junctions == 0);
+}
+
+TEST_CASE("Arachne retains a printable infill contour inside a tapered voxel spoke", "[Arachne][Regression][VoxelToolpaths]")
+{
+    Polygon spoke{{0,18}, {15,0}, {304,218}, {304,220}, {307,221}, {307,223},
+                  {312,225}, {312,226}, {317,229}, {311,247}, {303,242}, {299,242},
+                  {298,239}, {294,239}, {294,238}, {288,234}, {288,233}, {272,225}};
+    spoke.scale(scale_(0.05));
+    const Flow outer(0.42f, 0.2f, 0.4f), inner(0.45f, 0.2f, 0.4f);
+    const Polygons outline = offset(spoke, -0.5f * (outer.scaled_width() - outer.scaled_spacing()));
+    WallToolPathsParams params;
+    params.min_bead_width = 0.34f;
+    params.min_feature_size = 0.1f;
+    params.wall_transition_length = 0.4f;
+    params.wall_transition_filter_deviation = 0.1f;
+    WallToolPaths walls(outline, outer.scaled_spacing(), inner.scaled_spacing(), 1, 0, 0.2, params);
+    const Polygons &infill = walls.getInnerContour();
+    REQUIRE_FALSE(offset(infill, -0.25f * (outer.scaled_spacing() + inner.scaled_spacing())).empty());
+    CHECK(diff(infill, outline).empty());
+}
+
+TEST_CASE("A single wall around the layer 318 spoke leaves a printable golden-angle interior", "[Arachne][VoxelToolpaths][Regression]")
+{
+    std::ifstream input(std::string(TEST_DATA_DIR) + "/voxel_spoke_318.xy");
+    REQUIRE(input.good());
+    ExPolygon spoke;
+    int x, y;
+    while (input >> x >> y)
+        spoke.contour.points.emplace_back(x * 50000 - 49425000, y * 50000 - 38825000);
+    REQUIRE(spoke.contour.points.size() > 2);
+    const float width = GENERATE(0.21f, 0.215f, 0.22f, 0.225f, 0.23f);
+    CAPTURE(width);
+    const Flow flow(width, 0.1, 0.2);
+    const coord_t spacing = flow.scaled_spacing();
+    const Polygons outline = offset(spoke.simplify_p(scale_(0.012)), -0.5 * (flow.scaled_width() - spacing));
+    WallToolPathsParams params;
+    params.min_bead_width = 0.17;
+    params.min_feature_size = 0.05;
+    params.wall_transition_length = 0.2;
+    params.wall_transition_filter_deviation = 0.05;
+    WallToolPaths wall(outline, spacing, spacing, 1, 0, flow.height(), params);
+    ExtrusionEntityCollection paths;
+    for (const auto &level : wall.getToolPaths())
+        for (const auto &line : level)
+            if (line.size() > 1)
+                variable_width({to_thick_polyline(line)}, erExternalPerimeter, flow, paths.entities);
+    REQUIRE_FALSE(paths.empty());
+    ExPolygons inner;
+    SECTION("The dense golden-angle profile uses the area left by the walls") {
+        inner = PerimeterGenerator::dense_infill_region(spoke, paths);
+    }
+    SECTION("Other dense single-wall profiles retain the contour fallback") {
+        inner = union_ex(wall.getInnerContour());
+        if (inner.empty())
+            inner = union_ex(wall.single_wall_infill_fallback());
+    }
+    REQUIRE(area(inner) * 1e-12 > 20.);
+    CHECK(diff_ex(inner, ExPolygons{spoke}).empty());
+    FillGoldenAngle fill;
+    fill.bounding_box = BoundingBox(Point::new_scale(-49.425,-38.825), Point::new_scale(49.425,38.825));
+    fill.layer_id = 317;
+    fill.angle = PI / 4;
+    FillParams settings;
+    settings.density = 1.;
+    settings.flow = flow;
+    double length = 0.;
+    for (const auto &island : inner) {
+        Surface surface(stInternalSolid, island);
+        fill.spacing = flow.spacing();
+        length += total_length(fill.fill_surface(&surface, settings));
+    }
+    CHECK(length * 1e-6 > 90.);
+}
+
+TEST_CASE("A thin rib consumed by its wall gains no extra infill", "[Arachne][VoxelToolpaths][Regression]")
+{
+    const Polygons outline{Polygon::new_scale({{0,0},{10,0},{10,0.28},{0,0.28}})};
+    const Flow flow(0.22, 0.1, 0.2);
+    WallToolPathsParams params;
+    params.min_feature_size = 0.05;
+    params.min_bead_width = 0.17;
+    WallToolPaths wall(outline, flow.scaled_spacing(), flow.scaled_spacing(), 1, 0, flow.height(), params);
+    REQUIRE_FALSE(wall.getToolPaths().empty());
+    CHECK(wall.getInnerContour().empty());
+    CHECK(wall.single_wall_infill_fallback().empty());
+    ExtrusionEntityCollection emitted;
+    for (const auto &level : wall.getToolPaths())
+        for (const auto &line : level)
+            if (line.size() > 1)
+                variable_width({to_thick_polyline(line)}, erExternalPerimeter, flow, emitted.entities);
+    const auto remaining = PerimeterGenerator::dense_infill_region(ExPolygon(outline.front()), emitted);
+    CHECK(offset_ex(remaining, -0.5 * flow.scaled_spacing()).empty());
+}
+
+TEST_CASE("Dense infill preserves the material boundary and holes even without walls", "[Arachne][VoxelToolpaths]")
+{
+    ExPolygon material(Polygon::new_scale({{0,0}, {8,0}, {8,6}, {0,6}}));
+    material.holes.push_back(Polygon::new_scale({{2,2}, {2,4}, {6,4}, {6,2}}));
+    const auto interior = PerimeterGenerator::dense_infill_region(material, ExtrusionEntityCollection{});
+    REQUIRE(interior.size() == 1);
+    CHECK(diff_ex(ExPolygons{material}, interior).empty());
+    CHECK(diff_ex(interior, ExPolygons{material}).empty());
 }

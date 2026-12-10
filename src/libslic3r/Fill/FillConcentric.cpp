@@ -14,6 +14,9 @@
 #include "libslic3r/libslic3r.h"
 #include "libslic3r/Polygon.hpp"
 #include <algorithm>
+#include <cmath>
+#include <limits>
+#include "../Line.hpp"
 #include "libslic3r/PrintConfig.hpp"
 #include <cstddef>
 #include <cassert>
@@ -23,6 +26,69 @@
 #include "libslic3r/ExtrusionEntity.hpp"
 
 namespace Slic3r {
+
+// Fit a whole number of radial bead widths across a circular column. The innermost
+// centerline sits half a spacing from the axis, so its bead fills the center.
+std::vector<Arachne::VariableWidthLines> circular_fill_loops(const Polygons &outline, coord_t spacing, coord_t min_width)
+{
+    if (outline.size() != 1 || spacing <= 0 || outline.front().points.size() < 3)
+        return {};
+    const Polygon &rim = outline.front();
+    const Point center = rim.bounding_box().center();
+    if (!rim.contains(center))
+        return {};
+    double radius = std::numeric_limits<double>::max(), outer_radius = 0.;
+    for (const Line &edge : rim.lines()) {
+        radius = std::min(radius, center.distance_to(center.projection_onto(edge)));
+        outer_radius = std::max(outer_radius, center.distance_to(edge.a));
+    }
+    // Allow voxel steps inside half a bead. Offset the actual contour so those
+    // steps still determine the outer loops and the region's material boundary.
+    if (outer_radius - radius > 0.5 * spacing)
+        return {};
+    const int count = int(std::round(radius / spacing));
+    if (count < 1)
+        return {};
+    const coord_t width = coord_t(std::round(radius / count));
+    if (width < min_width || width > 1.25 * spacing)
+        return {};
+
+    std::vector<Arachne::VariableWidthLines> loops(count);
+    for (int i = 0; i < count; ++i) {
+        const Polygons inset = offset(rim, -(i + 0.5) * width, jtRound, 0.01 * spacing);
+        if (inset.size() != 1 || !inset.front().contains(center))
+            return {};
+        auto &ring = loops[i].emplace_back(i, false);
+        ring.is_closed = true;
+        for (const Point &point : inset.front().points)
+            ring.junctions.emplace_back(point, width, i);
+        ring.junctions.push_back(ring.junctions.front());
+    }
+    return loops;
+}
+
+// Arachne can end a family of rings with an open centerline. Only a closed
+// path has a seam. Let a very small ring retain at least half its circumference.
+void clip_concentric_loop(ThickPolyline &line, coord_t seam_gap)
+{
+    if (seam_gap <= 0 || !line.is_valid() || !line.is_closed())
+        return;
+    double trim = std::min<double>(seam_gap, 0.5 * line.length());
+    while (trim > 0. && line.points.size() > 1) {
+        const Point &a = line.points[line.points.size() - 2];
+        const Point &b = line.points.back();
+        const double length = a.distance_to(b);
+        if (trim < length) {
+            const double t = trim / length;
+            line.points.back() = lerp(b, a, t);
+            line.width.back() += t * (line.width[line.width.size() - 2] - line.width.back());
+            break;
+        }
+        trim -= length;
+        line.points.pop_back();
+        line.width.resize(line.width.size() - 2);
+    }
+}
 
 void FillConcentric::_fill_surface_single(
     const FillParams                &params, 
@@ -98,8 +164,12 @@ void FillConcentric::_fill_surface_single(
     // Keep valid paths only.
     size_t j = iPathFirst;
     for (size_t i = iPathFirst; i < polylines_out.size(); ++ i) {
-        polylines_out[i].clip_end(this->loop_clipping);
-        if (polylines_out[i].is_valid()) {
+        Polyline &line = polylines_out[i];
+        if (params.full_infill() && line.is_valid() && line.is_closed() && loop_clipping > 0)
+            line.clip_end(std::min<double>(loop_clipping, 0.5 * line.length()));
+        else if (!params.full_infill())
+            line.clip_end(loop_clipping);
+        if (line.is_valid() && (!params.full_infill() || line.length() >= 0.425 * scaled<double>(params.flow.nozzle_diameter()))) {
             if (j < i)
                 polylines_out[j] = std::move(polylines_out[i]);
             ++ j;
@@ -131,18 +201,20 @@ void FillConcentric::_fill_surface_single(const FillParams& params,
         coord_t                loops_count = std::max(bbox_size.x(), bbox_size.y()) / min_spacing + 1;
         Polygons               polygons = offset(expolygon, float(min_spacing) / 2.f);
 
-        double min_nozzle_diameter = *std::min_element(print_config->nozzle_diameter.values.begin(), print_config->nozzle_diameter.values.end());
+        const double nozzle = params.flow.nozzle_diameter();
         Arachne::WallToolPathsParams input_params;
-        input_params.min_bead_width = 0.85 * min_nozzle_diameter;
-        input_params.min_feature_size = 0.25 * min_nozzle_diameter;
-        input_params.wall_transition_length = 1.0 * min_nozzle_diameter;
+        input_params.min_bead_width = 0.85 * nozzle;
+        input_params.min_feature_size = 0.25 * nozzle;
+        input_params.wall_transition_length = 1.0 * nozzle;
         input_params.wall_transition_angle = 10;
-        input_params.wall_transition_filter_deviation = 0.25 * min_nozzle_diameter;
+        input_params.wall_transition_filter_deviation = 0.25 * nozzle;
         input_params.wall_distribution_count = 1;
 
-        Arachne::WallToolPaths wallToolPaths(polygons, min_spacing, min_spacing, loops_count, 0, params.layer_height, input_params);
-
-        std::vector<Arachne::VariableWidthLines>    loops = wallToolPaths.getToolPaths();
+        auto loops = circular_fill_loops(polygons, min_spacing, scaled<coord_t>(input_params.min_bead_width));
+        if (loops.empty()) {
+            Arachne::WallToolPaths wallToolPaths(polygons, min_spacing, min_spacing, loops_count, 0, params.layer_height, input_params);
+            loops = wallToolPaths.getToolPaths();
+        }
         std::vector<const Arachne::ExtrusionLine*> all_extrusions;
         for (Arachne::VariableWidthLines& loop : loops) {
             if (loop.empty())
@@ -180,8 +252,8 @@ void FillConcentric::_fill_surface_single(const FillParams& params,
         // Keep valid paths only.
         size_t j = firts_poly_idx;
         for (size_t i = firts_poly_idx; i < thick_polylines_out.size(); ++i) {
-            thick_polylines_out[i].clip_end(this->loop_clipping);
-            if (thick_polylines_out[i].is_valid()) {
+            clip_concentric_loop(thick_polylines_out[i], loop_clipping);
+            if (thick_polylines_out[i].is_valid() && thick_polylines_out[i].length() >= 0.5 * scaled<double>(input_params.min_bead_width)) {
                 if (j < i)
                     thick_polylines_out[j] = std::move(thick_polylines_out[i]);
                 ++j;

@@ -6,6 +6,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <algorithm>
 #include <cassert>
 #include <functional>
 #include <limits>
@@ -58,7 +59,9 @@ public:
      * \param snap_distance Points closer than this distance are considered to
      * be the same point.
      */
-    static void stitch(const Paths& lines, Paths& result_lines, Paths& result_polygons, coord_t max_stitch_distance = scaled<coord_t>(0.1), coord_t snap_distance = scaled<coord_t>(0.01))
+    static void stitch(const Paths& lines, Paths& result_lines, Paths& result_polygons, coord_t max_stitch_distance = scaled<coord_t>(0.1), coord_t snap_distance = scaled<coord_t>(0.01),
+                       coord_t extended_distance = 0,
+                       const std::function<bool(const Path &, const PathsPointIndex<Paths> &)> &can_extend = {})
     {
         if (lines.empty())
             return;
@@ -160,6 +163,20 @@ public:
                                            })
                     );
 
+                    if (!closest.initialized() && extended_distance > max_stitch_distance && can_extend && isOdd(chain)) {
+                        grid.processNearby(from, extended_distance, [&](const PathsPointIndex<Paths> &end) {
+                            if (!processed[end.poly_idx]) {
+                                const coord_t dist = (end.p() - from).template cast<double>().norm();
+                                if (dist > max_stitch_distance && dist < closest_distance && can_extend(chain, end)) {
+                                    closest = end;
+                                    closest_distance = dist;
+                                    closest_is_closing_polygon = false;
+                                }
+                            }
+                            return true;
+                        });
+                    }
+
                     if (!closest.initialized()          // we couldn't find any next line
                         || closest_is_closing_polygon   // we closed the polygon
                     )
@@ -168,7 +185,7 @@ public:
                     }
 
                     coord_t segment_dist = (make_point(chain.back()).template cast<int64_t>() - closest.p().template cast<int64_t>()).norm();
-                    assert(segment_dist <= max_stitch_distance + scaled<coord_t>(0.01));
+                    assert(segment_dist <= std::max(max_stitch_distance, extended_distance) + scaled<coord_t>(0.01));
                     const size_t old_size = chain.size();
                     if (closest.point_idx == 0)
                     {

@@ -789,21 +789,6 @@ static double length_off_reference(const std::vector<Arachne::VariableWidthLines
     return total_length(off_reference);
 }
 
-// ORCA: only_one_wall_top - area covered by the given walls at their local widths.
-static Polygons walls_footprint(const Arachne::VariableWidthLines &walls)
-{
-    Polygons footprint;
-    for (const Arachne::ExtrusionLine &el : walls)
-        for (size_t i = 1; i < el.junctions.size(); ++ i) {
-            const Arachne::ExtrusionJunction &a     = el.junctions[i - 1];
-            const Arachne::ExtrusionJunction &b     = el.junctions[i];
-            const coord_t                     width = std::max(a.w, b.w);
-            if (width > 0)
-                append(footprint, offset(Polyline(a.p, b.p), float(width) / 2.f));
-        }
-    return union_(footprint);
-}
-
 void PerimeterGenerator::split_top_surfaces(const ExPolygons &orig_polygons, ExPolygons &top_fills,
                                             ExPolygons &non_top_polygons, ExPolygons &fill_clip) const {
     // other perimeters
@@ -2640,6 +2625,12 @@ void bringContoursToFront(std::vector<PerimeterGeneratorArachneExtrusion>& order
 
 // Thanks, Cura developers, for implementing an algorithm for generating perimeters with variable width (Arachne) that is based on the paper
 // "A framework for adaptive width control of dense contour-parallel toolpaths in fused deposition modeling"
+ExPolygons PerimeterGenerator::dense_infill_region(const ExPolygon &material, const ExtrusionEntityCollection &walls)
+{
+    // Use a nonzero union: overlapping strokes at corners are covered once.
+    return diff_ex(ExPolygons{material}, union_ex(walls.polygons_covered_by_width()));
+}
+
 void PerimeterGenerator::process_arachne()
 {
     group_region_by_fuzzify(*this);
@@ -2742,7 +2733,16 @@ void PerimeterGenerator::process_arachne()
             Arachne::WallToolPaths wallToolPaths(last_p, bead_width_0, perimeter_spacing, coord_t(loop_number + 1),
                                                    wall_0_inset, layer_height, input_params_tmp);
             std::vector<Arachne::VariableWidthLines>   perimeters = wallToolPaths.getToolPaths();
-            ExPolygons  infill_contour = union_ex(wallToolPaths.getInnerContour());
+            const bool dense_single_wall = config->wall_loops == 1 && loop_number == 0 &&
+                config->sparse_infill_density.value == 100. && !m_spiral_vase;
+            const bool use_wall_coverage = !m_spiral_vase && inner_loop_number < 0 &&
+                uses_dense_wall_coverage(*config);
+            ExPolygons infill_contour;
+            if (!use_wall_coverage) {
+                infill_contour = union_ex(wallToolPaths.getInnerContour());
+                if (infill_contour.empty() && dense_single_wall)
+                    infill_contour = union_ex(wallToolPaths.single_wall_infill_fallback());
+            }
 
             // Check if there are some remaining perimeters to generate (the number of perimeters
             // is greater than one together with enabled the single perimeter on top surface feature).
@@ -3108,6 +3108,9 @@ void PerimeterGenerator::process_arachne()
                 result.has_loops = true;
             }
 
+            if (use_wall_coverage)
+                infill_contour = dense_infill_region(surface.expolygon, result.loops);
+
             const coord_t spacing = (perimeters.size() == 1) ? ext_perimeter_spacing2 : perimeter_spacing;
 
             if (offset_ex(infill_contour, -float(spacing / 2.)).empty())
@@ -3148,6 +3151,8 @@ void PerimeterGenerator::process_arachne()
             if (!top_expolygons.empty()) {
                 infill_exp = union_ex(infill_exp, offset_ex(top_expolygons, double(top_inset)));
             }
+            if (use_wall_coverage)
+                infill_exp = intersection_ex(infill_exp, ExPolygons{surface.expolygon});
             result.infill = std::move(infill_exp);
 
             // BBS: get the no-overlap infill expolygons
@@ -3159,6 +3164,8 @@ void PerimeterGenerator::process_arachne()
                     float(+min_perimeter_infill_spacing / 2.));
                 if (!top_expolygons.empty())
                     polyWithoutOverlap = union_ex(polyWithoutOverlap, top_expolygons);
+                if (use_wall_coverage)
+                    polyWithoutOverlap = intersection_ex(polyWithoutOverlap, ExPolygons{surface.expolygon});
                 result.no_overlap = std::move(polyWithoutOverlap);
             }
       }

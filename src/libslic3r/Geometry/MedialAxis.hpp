@@ -16,7 +16,7 @@ namespace Slic3r::Geometry {
 class MedialAxis {
 public:
     MedialAxis(double min_width, double max_width, const ExPolygon &expolygon);
-    void build(ThickPolylines* polylines);
+    void build(ThickPolylines* polylines, bool gap_fill = false);
     void build(Polylines* polylines);
     
 private:
@@ -45,7 +45,7 @@ private:
     std::vector<EdgeData> m_edge_data;
 
     void process_edge_neighbors(const VD::edge_type* edge, ThickPolyline* polyline);
-    bool validate_edge(const VD::edge_type* edge);
+    bool validate_edge(const VD::edge_type* edge, bool gap_fill);
 };
 
 } // namespace Slicer::Geometry
