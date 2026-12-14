@@ -31,7 +31,7 @@ namespace Slic3r {
 // centerline sits half a spacing from the axis, so its bead fills the center.
 std::vector<Arachne::VariableWidthLines> circular_fill_loops(const Polygons &outline, coord_t spacing, coord_t min_width)
 {
-    if (outline.size() != 1 || spacing <= 0 || outline.front().points.size() < 3)
+    if (outline.size() != 1 || spacing <= 0 || min_width <= 0 || outline.front().points.size() < 3)
         return {};
     const Polygon &rim = outline.front();
     const Point center = rim.bounding_box().center();
@@ -46,22 +46,38 @@ std::vector<Arachne::VariableWidthLines> circular_fill_loops(const Polygons &out
     // steps still determine the outer loops and the region's material boundary.
     if (outer_radius - radius > 0.5 * spacing)
         return {};
-    const int count = int(std::round(radius / spacing));
+    // Use the area-equivalent radius so a single inward step does not
+    // decide the count. Limit it to rings with a printable bead width.
+    const double fit_radius = std::sqrt(std::abs(rim.area()) / PI);
+    const int count = std::min(int(std::round(fit_radius / spacing)), int(fit_radius / min_width));
     if (count < 1)
         return {};
-    const coord_t width = coord_t(std::round(radius / count));
-    if (width < min_width || width > 1.25 * spacing)
+    const coord_t width = coord_t(std::round(fit_radius / count));
+    if (width > 1.25 * spacing || 0.5 * width >= radius)
         return {};
 
     std::vector<Arachne::VariableWidthLines> loops(count);
+    Polygons inset = outline;
     for (int i = 0; i < count; ++i) {
-        const Polygons inset = offset(rim, -(i + 0.5) * width, jtRound, 0.01 * spacing);
-        if (inset.size() != 1 || !inset.front().contains(center))
-            return {};
         auto &ring = loops[i].emplace_back(i, false);
         ring.is_closed = true;
-        for (const Point &point : inset.front().points)
-            ring.junctions.emplace_back(point, width, i);
+        if (i + 1 == count) {
+            // Deep offsets of stair steps can leave an eccentric or split
+            // last loop. Fit it directly inside the rim's inscribed disk.
+            constexpr int segments = 16;
+            for (int j = 0; j < segments; ++j) {
+                const double angle = 2. * PI * j / segments;
+                const Point delta(coord_t(0.5 * width * std::cos(angle)), coord_t(0.5 * width * std::sin(angle)));
+                ring.junctions.emplace_back(center + delta, width, i);
+            }
+        } else {
+            // Reuse the previous inset instead of re-offsetting every voxel edge.
+            inset = offset(inset, i == 0 ? -0.5 * width : -width, jtRound, 0.01 * spacing);
+            if (inset.size() != 1 || !inset.front().contains(center))
+                return {};
+            for (const Point &point : inset.front().points)
+                ring.junctions.emplace_back(point, width, i);
+        }
         ring.junctions.push_back(ring.junctions.front());
     }
     return loops;
@@ -87,6 +103,56 @@ void clip_concentric_loop(ThickPolyline &line, coord_t seam_gap)
         trim -= length;
         line.points.pop_back();
         line.width.resize(line.width.size() - 2);
+    }
+}
+
+void concentric_fill_paths(const Polygons &outline, const FillParams &params, coord_t spacing,
+                           coord_t seam_gap, ThickPolylines &paths)
+{
+    if (outline.empty() || spacing <= 0)
+        return;
+    const double nozzle = params.flow.nozzle_diameter();
+    const coord_t min_width = scaled<coord_t>(0.85 * nozzle);
+    // Arachne uses spacing internally. A deposited bead is wider by the
+    // rounded edges of the cross-section, as in variable_width().
+    const coord_t min_spacing = min_width - (params.flow.scaled_width() - params.flow.scaled_spacing());
+    auto loops = circular_fill_loops(outline, spacing, min_spacing);
+    if (loops.empty()) {
+        Arachne::WallToolPathsParams settings;
+        settings.min_bead_width = 0.85 * nozzle;
+        settings.min_feature_size = 0.25 * nozzle;
+        settings.wall_transition_length = params.pattern == ipConcentricInternal ? 0.4 : nozzle;
+        settings.wall_transition_angle = 10;
+        settings.wall_transition_filter_deviation = 0.25 * nozzle;
+        settings.wall_distribution_count = 1;
+        const auto size = get_extents(outline).size().eval();
+        const int count = std::max(size.x(), size.y()) / spacing + 1;
+        Arachne::WallToolPaths walls(outline, spacing, spacing, count, 0, params.layer_height, settings);
+        loops = walls.getToolPaths();
+    }
+
+    std::vector<const Arachne::ExtrusionLine*> lines;
+    for (const auto &level : loops)
+        for (const auto &line : level)
+            if (line.size() > 1)
+                lines.push_back(&line);
+    if (params.fill_order != SurfaceFillOrder::Default) {
+        const bool outward = params.fill_order == SurfaceFillOrder::Outward;
+        std::stable_sort(lines.begin(), lines.end(), [outward](const auto *a, const auto *b) {
+            return outward ? a->inset_idx > b->inset_idx : a->inset_idx < b->inset_idx;
+        });
+    }
+
+    Point last(0, 0);
+    for (const auto *line : lines) {
+        ThickPolyline path = Arachne::to_thick_polyline(*line);
+        if (line->is_closed && path.is_closed() && path.width.front() == path.width.back())
+            path.start_at_index(last.nearest_point_index(path.points));
+        clip_concentric_loop(path, seam_gap);
+        if (path.is_valid() && path.length() >= 0.5 * min_width) {
+            last = path.last_point();
+            paths.emplace_back(std::move(path));
+        }
     }
 }
 
@@ -182,6 +248,14 @@ void FillConcentric::_fill_surface_single(
     // We want the loops to be split inside the G-code generator to get optimum path planning.
 }
 
+ThickPolylines FillConcentric::fill_surface_arachne(const Surface *surface, const FillParams &params)
+{
+    ThickPolylines paths = Fill::fill_surface_arachne(surface, params);
+    if (params.full_infill() && !params.dont_adjust && params.fill_order == SurfaceFillOrder::Default && !paths.empty())
+        reorder_by_shortest_traverse(paths);
+    return paths;
+}
+
 void FillConcentric::_fill_surface_single(const FillParams& params,
     unsigned int                   thickness_layers,
     const std::pair<float, Point>& direction,
@@ -189,81 +263,14 @@ void FillConcentric::_fill_surface_single(const FillParams& params,
     ThickPolylines& thick_polylines_out)
 {
     assert(params.use_arachne);
-    assert(this->print_config != nullptr && this->print_object_config != nullptr);
 
     // no rotation is supported for this infill pattern
-    Point   bbox_size = expolygon.contour.bounding_box().size();
     coord_t min_spacing = scaled<coord_t>(this->spacing);
     if (min_spacing <= 0)
         return;
 
-    if (params.density > 0.9999f && !params.dont_adjust) {
-        coord_t                loops_count = std::max(bbox_size.x(), bbox_size.y()) / min_spacing + 1;
-        Polygons               polygons = offset(expolygon, float(min_spacing) / 2.f);
-
-        const double nozzle = params.flow.nozzle_diameter();
-        Arachne::WallToolPathsParams input_params;
-        input_params.min_bead_width = 0.85 * nozzle;
-        input_params.min_feature_size = 0.25 * nozzle;
-        input_params.wall_transition_length = 1.0 * nozzle;
-        input_params.wall_transition_angle = 10;
-        input_params.wall_transition_filter_deviation = 0.25 * nozzle;
-        input_params.wall_distribution_count = 1;
-
-        auto loops = circular_fill_loops(polygons, min_spacing, scaled<coord_t>(input_params.min_bead_width));
-        if (loops.empty()) {
-            Arachne::WallToolPaths wallToolPaths(polygons, min_spacing, min_spacing, loops_count, 0, params.layer_height, input_params);
-            loops = wallToolPaths.getToolPaths();
-        }
-        std::vector<const Arachne::ExtrusionLine*> all_extrusions;
-        for (Arachne::VariableWidthLines& loop : loops) {
-            if (loop.empty())
-                continue;
-            for (const Arachne::ExtrusionLine& wall : loop)
-                all_extrusions.emplace_back(&wall);
-        }
-
-        // Orca: a forced fill order prints the loops in strictly monotonic depth order so
-        // that surfaces broken up by holes or slots cannot hop outward and back inward.
-        const bool forced_fill_order = params.fill_order != SurfaceFillOrder::Default;
-        if (forced_fill_order) {
-            const bool outward = params.fill_order == SurfaceFillOrder::Outward;
-            std::stable_sort(all_extrusions.begin(), all_extrusions.end(),
-                             [outward](const Arachne::ExtrusionLine *a, const Arachne::ExtrusionLine *b) {
-                                 return outward ? a->inset_idx > b->inset_idx : a->inset_idx < b->inset_idx;
-                             });
-        }
-
-        // Split paths using a nearest neighbor search.
-        size_t firts_poly_idx = thick_polylines_out.size();
-        Point  last_pos(0, 0);
-        for (const Arachne::ExtrusionLine* extrusion : all_extrusions) {
-            if (extrusion->empty())
-                continue;
-
-            ThickPolyline thick_polyline = Arachne::to_thick_polyline(*extrusion);
-            if (extrusion->is_closed)
-                thick_polyline.start_at_index(last_pos.nearest_point_index(thick_polyline.points));
-            thick_polylines_out.emplace_back(std::move(thick_polyline));
-            last_pos = thick_polylines_out.back().last_point();
-        }
-
-        // clip the paths to prevent the extruder from getting exactly on the first point of the loop
-        // Keep valid paths only.
-        size_t j = firts_poly_idx;
-        for (size_t i = firts_poly_idx; i < thick_polylines_out.size(); ++i) {
-            clip_concentric_loop(thick_polylines_out[i], loop_clipping);
-            if (thick_polylines_out[i].is_valid() && thick_polylines_out[i].length() >= 0.5 * scaled<double>(input_params.min_bead_width)) {
-                if (j < i)
-                    thick_polylines_out[j] = std::move(thick_polylines_out[i]);
-                ++j;
-            }
-        }
-        if (j < thick_polylines_out.size())
-            thick_polylines_out.erase(thick_polylines_out.begin() + int(j), thick_polylines_out.end());
-
-        if (!forced_fill_order)
-            reorder_by_shortest_traverse(thick_polylines_out);
+    if (params.full_infill() && !params.dont_adjust) {
+        concentric_fill_paths(offset(expolygon, float(min_spacing) / 2.f), params, min_spacing, loop_clipping, thick_polylines_out);
     }
     else {
         Polylines polylines;

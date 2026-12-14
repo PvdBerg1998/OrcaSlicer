@@ -20884,6 +20884,9 @@ void Plater::reslice()
                 object->sla_points_status = sla::PointsStatus::Generating;
     }
 
+    if (printer_technology() == ptFFF && !only_gcode_mode())
+        p->partplate_list.get_current_fff_print().invalidate_plugin_slices();
+
     //FIXME Don't reslice if export of G-code or sending to OctoPrint is running.
     // bitmask of UpdateBackgroundProcessReturnState
     unsigned int state = this->p->update_background_process(true);

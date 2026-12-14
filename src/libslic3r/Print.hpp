@@ -1317,6 +1317,7 @@ public:
     //BBS: export gcode from previous gcode file from 3mf
     void set_gcode_file_ready();
     void set_gcode_file_invalidated();
+    void invalidate_plugin_slices();
     // For the background thread that exported the G-code, when a step that then edits the file in place
     // (post-processing scripts or plugins) failed and may have left it half edited: the next run exports
     // the G-code again instead of reusing it.

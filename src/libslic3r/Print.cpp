@@ -3346,8 +3346,12 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
 
     // Invalidate cached slices when a slicing pipeline plugin is active.
     if (m_pipeline_plugin_active && use_cache) {
+        // This is the worker. Calling the UI cancel callback here can wait
+        // for the very thread performing this invalidation.
+        std::scoped_lock<std::mutex> lock(this->state_mutex());
+        this->invalidate_all_steps_without_cancel();
         for (PrintObject *obj : m_objects)
-            obj->invalidate_step(posSlice);
+            obj->invalidate_all_steps_without_cancel();
         use_cache = false;
     }
 
@@ -5807,7 +5811,18 @@ void Print::set_gcode_file_ready()
 	this->set_done(psGCodeExport);
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ <<  boost::format(": done");
 }
-//BBS: add gcode file preload logic
+
+// Called from the UI on an explicit reslice. A plugin may read a volume
+// whose contents changed without a change to the project or settings.
+void Print::invalidate_plugin_slices()
+{
+    std::scoped_lock<std::mutex> lock(this->state_mutex());
+    const auto *plugins = config().option<ConfigOptionStrings>("slicing_pipeline_plugin");
+    if (s_slicing_pipeline_hook_fn && plugins && !plugins->values.empty())
+        for (PrintObject *obj : m_objects)
+            obj->invalidate_step(posSlice);
+}
+
 void Print::set_gcode_file_invalidated()
 {
     this->invalidate_step(psGCodeExport);

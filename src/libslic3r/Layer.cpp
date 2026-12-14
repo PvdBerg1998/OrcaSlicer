@@ -1,4 +1,5 @@
 #include "Layer.hpp"
+#include "AABBTreeIndirect.hpp"
 #include "ClipperUtils.hpp"
 #include "Polygon.hpp"
 #include "Point.hpp"
@@ -209,24 +210,23 @@ bool Layer::is_perimeter_compatible(const Print& print, const PrintRegion& a, co
 void Layer::make_perimeters(bool collect_unprinted_islands)
 {
     BOOST_LOG_TRIVIAL(trace) << "Generating perimeters for layer " << this->id();
-    for (LayerRegion *region : m_regions)
+    // Recovery can regenerate a layer and both neighbours. Start with
+    // fresh masks even if a region is now empty or joins a compatible group.
+    for (LayerRegion *region : m_regions) {
         region->unprinted_islands.clear();
-
-    const auto clear_generated_extrusions = [](LayerRegion *layer_region) {
-        layer_region->perimeters.clear();
-        layer_region->fills.clear();
-        layer_region->thin_fills.clear();
-    };
+        region->fill_surfaces.clear();
+        region->fill_expolygons.clear();
+        region->fill_no_overlap_expolygons.clear();
+        region->perimeters.clear();
+        region->fills.clear();
+        region->thin_fills.clear();
+    }
 
     // keep track of regions whose perimeters we have already generated
     std::vector<unsigned char> done(m_regions.size(), false);
 
     for (LayerRegionPtrs::iterator layerm = m_regions.begin(); layerm != m_regions.end(); ++ layerm)
-    	if ((*layerm)->slices.empty()) {
- 			(*layerm)->perimeters.clear();
- 			(*layerm)->fills.clear();
- 			(*layerm)->thin_fills.clear();
-    	} else {
+        if (!(*layerm)->slices.empty()) {
 	        size_t region_id = layerm - m_regions.begin();
 	        if (done[region_id])
 	            continue;
@@ -249,22 +249,16 @@ void Layer::make_perimeters(bool collect_unprinted_islands)
                         continue;
                     if (is_perimeter_compatible(*m_object->print(), this_region, other_region))
                     {
-                        clear_generated_extrusions(other_layerm);
                         layerms.push_back(other_layerm);
                         done[it - m_regions.begin()] = true;
                     }
 		        }
 
 	        if (layerms.size() == 1) {  // optimization
-	            (*layerm)->fill_surfaces.surfaces.clear();
                 (*layerm)->make_perimeters((*layerm)->slices, {*layerm}, &(*layerm)->fill_surfaces, &(*layerm)->fill_no_overlap_expolygons,
                     collect_unprinted_islands ? &(*layerm)->unprinted_islands : nullptr);
 	            (*layerm)->fill_expolygons = to_expolygons((*layerm)->fill_surfaces.surfaces);
 	        } else {
-	            // Orca: Unlike the compatible regions above, the initiating region has not
-	            // been cleared yet and may contain paths from a previous incompatible run.
-	            clear_generated_extrusions(*layerm);
-
 	            SurfaceCollection new_slices;
 	            // Use the region with highest infill rate, as the make_perimeters() function below decides on the gap fill based on the infill existence.
 	            LayerRegion *layerm_config = layerms.front();
@@ -286,7 +280,14 @@ void Layer::make_perimeters(bool collect_unprinted_islands)
 	            SurfaceCollection fill_surfaces;
                 //BBS
                 ExPolygons fill_no_overlap;
-	            layerm_config->make_perimeters(new_slices, layerms, &fill_surfaces, &fill_no_overlap);
+                ExPolygons discarded;
+                layerm_config->make_perimeters(new_slices, layerms, &fill_surfaces, &fill_no_overlap,
+                                               collect_unprinted_islands ? &discarded : nullptr);
+                // Undo the safety expansion and restore ownership. Recovery
+                // still requires an exact original island and matching hole.
+                if (!discarded.empty())
+                    for (LayerRegion *region : layerms)
+                        region->unprinted_islands = intersection_ex(region->slices.surfaces, discarded);
 
 	            // assign fill_surfaces to each layer
 	            if (!fill_surfaces.surfaces.empty()) {
@@ -338,15 +339,18 @@ bool Layer::reassign_unprinted_islands()
     const auto box_key = [](const BoundingBox &b) -> BoxKey {
         return {b.min.x(), b.min.y(), b.max.x(), b.max.y()};
     };
+    using Tree = AABBTreeIndirect::Tree<2, coord_t>;
+    const auto intersects = [](const BoundingBox &box) {
+        return AABBTreeIndirect::intersecting(Tree::BoundingBox(box.min, box.max));
+    };
     struct RegionIndex {
         std::map<BoxKey, std::vector<size_t>> surfaces;
         std::map<BoxKey, std::vector<std::pair<size_t, size_t>>> holes;
-        std::vector<BoundingBox> boxes;
+        Tree surfaces_tree, coverage_tree;
         std::vector<unsigned char> remove_surface;
         std::vector<std::vector<unsigned char>> remove_hole;
         std::vector<signed char> printable; // -1: not checked, 0: no output, 1: output.
         Polygons coverage;
-        std::vector<BoundingBox> coverage_boxes;
         bool coverage_ready = false;
         bool dirty = false;
     };
@@ -358,18 +362,21 @@ bool Layer::reassign_unprinted_islands()
             throw CanceledException();
         const auto &surfaces = m_regions[r]->slices.surfaces;
         auto &idx = indexes[r];
-        idx.boxes.reserve(surfaces.size());
+        std::vector<AABBTreeIndirect::BoundingBoxWrapper> boxes;
+        boxes.reserve(surfaces.size());
         idx.remove_surface.resize(surfaces.size(), false);
         idx.remove_hole.resize(surfaces.size());
         idx.printable.resize(surfaces.size(), -1);
         for (size_t i = 0; i < surfaces.size(); ++i) {
             const auto &expolygon = surfaces[i].expolygon;
-            idx.boxes.push_back(get_extents(expolygon));
-            idx.surfaces[box_key(idx.boxes.back())].push_back(i);
+            const BoundingBox box = get_extents(expolygon);
+            boxes.emplace_back(i, box);
+            idx.surfaces[box_key(box)].push_back(i);
             idx.remove_hole[i].resize(expolygon.holes.size(), false);
             for (size_t h = 0; h < expolygon.holes.size(); ++h)
                 idx.holes[box_key(get_extents(expolygon.holes[h]))].emplace_back(i, h);
         }
+        idx.surfaces_tree.build(std::move(boxes));
     }
 
     bool changed = false;
@@ -434,10 +441,11 @@ bool Layer::reassign_unprinted_islands()
                 ExPolygons nearby;
                 const auto &idx = indexes[r];
                 const auto &other = m_regions[r]->slices.surfaces;
-                for (size_t si = 0; si < other.size(); ++si)
-                    if (!(r == source_id && si == original) &&
-                        !(r == recipient && si == surface_idx) && bbox.overlap(idx.boxes[si]))
-                        nearby.push_back(other[si].expolygon);
+                AABBTreeIndirect::traverse(idx.surfaces_tree, intersects(bbox), [&](const auto &node) {
+                    if (!(r == source_id && node.idx == original) && !(r == recipient && node.idx == surface_idx))
+                        nearby.push_back(other[node.idx].expolygon);
+                    return true;
+                });
                 ambiguous = !nearby.empty() && !intersection_ex(ExPolygons{island}, nearby).empty();
             }
             if (ambiguous)
@@ -450,19 +458,22 @@ bool Layer::reassign_unprinted_islands()
                     target.coverage = region->perimeters.polygons_covered_by_width();
                     region->thin_fills.polygons_covered_by_width(target.coverage, 0.f);
                     polygons_append(target.coverage, to_polygons(region->fill_surfaces.surfaces));
-                    target.coverage_boxes.reserve(target.coverage.size());
-                    for (const Polygon &polygon : target.coverage)
-                        target.coverage_boxes.push_back(get_extents(polygon));
+                    std::vector<AABBTreeIndirect::BoundingBoxWrapper> boxes;
+                    boxes.reserve(target.coverage.size());
+                    for (size_t i = 0; i < target.coverage.size(); ++i)
+                        boxes.emplace_back(i, get_extents(target.coverage[i]));
+                    target.coverage_tree.build(std::move(boxes));
                     target.coverage_ready = true;
                 }
                 // Disconnected components need only the coverage polygons whose
                 // bounds overlap them, not every extrusion on the whole layer.
                 Polygons nearby_coverage;
-                for (size_t p = 0; p < target.coverage.size(); ++p)
-                    if (target.boxes[surface_idx].overlap(target.coverage_boxes[p]))
-                        nearby_coverage.push_back(target.coverage[p]);
-                target.printable[surface_idx] = !intersection_ex(
-                    ExPolygons{m_regions[recipient]->slices.surfaces[surface_idx].expolygon}, nearby_coverage).empty();
+                const ExPolygon &surface = m_regions[recipient]->slices.surfaces[surface_idx].expolygon;
+                AABBTreeIndirect::traverse(target.coverage_tree, intersects(get_extents(surface)), [&](const auto &node) {
+                    nearby_coverage.push_back(target.coverage[node.idx]);
+                    return true;
+                });
+                target.printable[surface_idx] = !intersection_ex(ExPolygons{surface}, nearby_coverage).empty();
             }
             if (!target.printable[surface_idx])
                 continue;

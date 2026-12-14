@@ -1,3 +1,4 @@
+#include "libslic3r/Utils.hpp"
 #include <catch2/catch_test_macros.hpp>
 #include "libslic3r/Config.hpp"
 #include "libslic3r/Model.hpp"
@@ -583,4 +584,37 @@ TEST_CASE("Fuzzing slice contours at the Slice boundary cascades with bounded di
     //     no more than ~2*thickness (one thickness per side, plus rounding slack).
     CHECK(fz.width > base.width);
     CHECK(fz.width < base.width + 2.5 * scale_(kThickness));
+}
+
+TEST_CASE("An explicit reslice reloads plugin geometry without a settings change", "[slicing_pipeline][VoxelToolpaths]")
+{
+    Print print;
+    Model model;
+    auto config = DynamicPrintConfig::full_print_config();
+    config.set_key_value("slicing_pipeline_plugin", new ConfigOptionStrings({"probe"}));
+    double inset = 0.;
+    size_t calls = 0;
+    Print::set_slicing_pipeline_hook_fn([&](Print &, const PrintObject *object, SlicingPipelineStepPlugin step) {
+        if (step != SlicingPipelineStepPlugin::posSlice || !object)
+            return;
+        ++calls;
+        for (auto *layer : const_cast<PrintObject *>(object)->layers())
+            for (auto *region : layer->regions())
+                region->slices.set(offset_ex(region->slices.surfaces, -scale_(inset)), stInternal);
+    });
+    const ScopeGuard reset_hook([] { Print::set_slicing_pipeline_hook_fn(nullptr); });
+    init_print({cube(10)}, print, model, config);
+    print.process();
+    const double initial = outer_slices_width(print);
+    REQUIRE(calls == 1);
+    inset = 1.;
+    print.invalidate_plugin_slices();
+    CHECK_FALSE(print.is_step_done(posSlice));
+    print.process();
+    CHECK(calls == 2);
+    CHECK(outer_slices_width(print) < 0.9 * initial);
+    inset = 0.;
+    print.process(nullptr, true);
+    CHECK(calls == 3);
+    CHECK(std::abs(outer_slices_width(print) - initial) < 1e-5);
 }

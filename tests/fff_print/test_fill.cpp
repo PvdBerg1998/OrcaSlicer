@@ -2746,3 +2746,58 @@ TEST_CASE("Wall-derived infill preserves dense and sparse block interiors", "[Fi
         }
     }
 }
+
+TEST_CASE("Wall regeneration replaces all derived fill boundaries", "[Fill][VoxelToolpaths]")
+{
+    const char *generator = GENERATE("classic", "arachne");
+    Print print;
+    Test::init_and_process_print({make_cube(12, 12, 2)}, print, {
+        {"wall_generator", generator}, {"wall_loops", "2"}, {"sparse_infill_density", "100%"},
+        {"top_shell_layers", "0"}, {"bottom_shell_layers", "0"}, {"dense_infill_from_walls", "1"}
+    });
+    Layer *layer = print.get_object(0)->get_layer(2);
+    layer->restore_untyped_slices();
+    LayerRegion *region = layer->get_region(0);
+    layer->make_perimeters(true);
+    const auto fresh = region->fill_no_overlap_expolygons;
+    REQUIRE_FALSE(fresh.empty());
+    const double volume = region->perimeters.total_volume();
+    layer->make_perimeters();
+    CHECK(region->fill_no_overlap_expolygons.size() == fresh.size());
+    CHECK(diff_ex(fresh, region->fill_no_overlap_expolygons).empty());
+    CHECK(diff_ex(region->fill_no_overlap_expolygons, fresh).empty());
+    CHECK(std::abs(volume - region->perimeters.total_volume()) < 1e-6);
+    region->slices.clear();
+    layer->make_perimeters();
+    CHECK(region->perimeters.empty());
+    CHECK(region->fill_surfaces.empty());
+    CHECK(region->fill_expolygons.empty());
+    CHECK(region->fill_no_overlap_expolygons.empty());
+}
+
+TEST_CASE("A compatible modifier keeps its own discarded islands", "[UnprintedIslands][VoxelToolpaths]")
+{
+    PrintRegion modifier;
+    Print print;
+    Test::init_and_process_print({make_cube(12, 12, 2)}, print, {
+        {"wall_generator","arachne"}, {"wall_loops","2"}, {"sparse_infill_density","100%"},
+        {"top_shell_layers","0"}, {"bottom_shell_layers","0"}
+    });
+    Layer *layer = print.get_object(0)->layers().back();
+    layer->restore_untyped_slices();
+    LayerRegion *base = layer->get_region(0);
+    auto cfg = base->region().config();
+    cfg.solid_infill_direction.value += 10;
+    modifier.set_config(cfg);
+    REQUIRE(Layer::is_perimeter_compatible(print, base->region(), modifier));
+    LayerRegion *other = layer->add_region(&modifier);
+    const ExPolygons tiny{ExPolygon(Polygon::new_scale({{20,20},{20.04,20},{20.04,20.04},{20,20.04}}))};
+    other->slices.set(tiny, stInternal);
+    layer->make_perimeters(true);
+    CHECK(base->unprinted_islands.empty());
+    REQUIRE(other->unprinted_islands.size() == 1);
+    CHECK(diff_ex(tiny, other->unprinted_islands).empty());
+    CHECK(diff_ex(other->unprinted_islands, tiny).empty());
+    layer->make_perimeters(false);
+    CHECK(other->unprinted_islands.empty());
+}
