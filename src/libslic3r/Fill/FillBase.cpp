@@ -75,7 +75,6 @@ Fill* Fill::new_from_type(const InfillPattern type)
     case ipTpmsFK:              return new FillTpmsFK();
     case ipRectilinear:         return new FillRectilinear();
     case ipGoldenAngle:         return new FillGoldenAngle();
-    case ipShiftingRectilinear: return new FillShiftingRectilinear();
     case ipAlignedRectilinear:  return new FillAlignedRectilinear();
     case ipCrossHatch:          return new FillCrossHatch();
     case ipMonotonic:           return new FillMonotonic();
@@ -227,6 +226,13 @@ void Fill::fill_surface_extrusion(const Surface* surface, const FillParams& para
 
         // Orca: run gap fill
         this->_create_gap_fill(surface, params, eec);
+    } else if (params.extrusion_role == erSolidInfill && params.full_infill() && !surface->is_bridge() &&
+               params.config && uses_dense_wall_coverage(*params.config) && !params.config->infill_combination.value &&
+               print_object_config && print_object_config->wall_generator.value == PerimeterGeneratorType::Arachne &&
+               print_config && !print_config->spiral_mode) {
+        // Native gap fill needs an existing path. A narrow, disconnected
+        // solid surface can fall entirely between two parallel grid lines.
+        FillConcentricInternal::fill_empty_surface(no_overlap_expolygons, params, out);
     }
 }
 

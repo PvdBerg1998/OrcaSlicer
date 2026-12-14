@@ -2057,7 +2057,8 @@ void PerimeterGenerator::process_classic()
             infill_exp = union_ex(infill_exp, one_wall_top_reclaimed);
         this->fill_surfaces->append(infill_exp, stInternal);
 
-        apply_extra_perimeters(infill_exp);
+        if (this->loops->entities.size() > loops_before)
+            apply_extra_perimeters(infill_exp);
 
         // BBS: get the no-overlap infill expolygons
         {
@@ -3113,7 +3114,7 @@ void PerimeterGenerator::process_arachne()
 
             const coord_t spacing = (perimeters.size() == 1) ? ext_perimeter_spacing2 : perimeter_spacing;
 
-            if (offset_ex(infill_contour, -float(spacing / 2.)).empty())
+            if (!use_wall_coverage && offset_ex(infill_contour, -float(spacing / 2.)).empty())
                 infill_contour.clear(); // Infill region is too small, so let's filter it out.
 
             // create one more offset to be used as boundary for fill
@@ -3178,7 +3179,8 @@ void PerimeterGenerator::process_arachne()
             // Moved, not copied: append(const ExtrusionEntity &) clones the whole wall tree of the island.
             this->loops->append(std::move(result.loops));
         this->fill_surfaces->append(result.infill, stInternal);
-        apply_extra_perimeters(result.infill);
+        if (result.has_loops)
+            apply_extra_perimeters(result.infill);
         append(*this->fill_no_overlap, std::move(result.no_overlap));
     }
 }

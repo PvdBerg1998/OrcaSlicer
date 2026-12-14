@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/catch_message.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include "libslic3r/BoundingBox.hpp"
 #include "libslic3r/ClipperUtils.hpp"
@@ -6,6 +7,7 @@
 #include "libslic3r/ExtrusionEntityCollection.hpp"
 #include "libslic3r/Flow.hpp"
 #include "libslic3r/Fill/FillBase.hpp"
+#include "libslic3r/Fill/FillConcentric.hpp"
 #include "libslic3r/Fill/FillRectilinear.hpp"
 #include "libslic3r/Layer.hpp"
 #include "libslic3r/PerimeterGenerator.hpp"
@@ -81,7 +83,7 @@ struct IslandFixture {
             region->fill_no_overlap_expolygons.clear();
             region->unprinted_islands.clear();
             const LayerRegionPtrs compatible{region};
-            const Flow flow{float(width), float(height), float(width)};
+            const Flow flow{float(width), float(height), float(print_config.nozzle_diameter.values.front())};
             PerimeterGenerator g(&region->slices, &compatible, height, layer.slice_z, flow,
                 &region->region().config(), &object_config, &print_config, false, 0.,
                 &region->perimeters, &region->thin_fills, &region->fill_surfaces,
@@ -464,4 +466,100 @@ TEST_CASE("Overlapping source surfaces cannot create overlapping material after 
     REQUIRE_FALSE(f.layer.reassign_unprinted_islands());
     CHECK(same_area(to_expolygons(f.a->slices.surfaces), before_a));
     CHECK(same_area(to_expolygons(f.b->slices.surfaces), before_b));
+}
+
+TEST_CASE("Off-grid voxel columns keep their centers after walls, seam clipping and extrusion", "[Fill][VoxelToolpaths]")
+{
+    const double nozzle = GENERATE(0.2, 0.4);
+    const double radius = GENERATE(0.55, 0.67, 0.70, 1.03, 1.18, 1.75, 2.35, 3.04);
+    const double dx = 0.017, dy = 0.008, voxel = 0.05;
+    const Flow flow(1.1 * nozzle, 0.5 * nozzle, nozzle);
+    const coord_t spacing = flow.scaled_spacing();
+    Polygons rows;
+    for (int y = -int(radius/voxel)-1; y <= int(radius/voxel); ++y) {
+        const double z = (y + 0.5) * voxel - dy;
+        if (std::abs(z) >= radius)
+            continue;
+        const double x = std::sqrt(radius * radius - z * z);
+        const double a = std::round((dx - x)/voxel) * voxel;
+        const double b = std::round((dx + x)/voxel) * voxel;
+        if (a < b)
+            rows.push_back(Polygon::new_scale({{a,y*voxel},{b,y*voxel},{b,(y+1)*voxel},{a,(y+1)*voxel}}));
+    }
+    const ExPolygon disk = union_ex(rows).front();
+    IslandFixture fixture(0.04);
+    fixture.width = flow.width();
+    fixture.height = flow.height();
+    fixture.print_config.nozzle_diameter.values = {nozzle, nozzle};
+    fixture.print_config.resolution.value = 0.012;
+    fixture.object_config.gap_fill_target.value = gftEverywhere;
+    auto config = fixture.material_a.config();
+    config.top_shell_layers.value = config.bottom_shell_layers.value = 0;
+    config.wall_loops.value = 1;
+    config.wall_sequence.value = WallSequence::OuterInner;
+    config.dense_infill_from_walls.value = true;
+    config.infill_combination.value = false;
+    config.infill_wall_overlap.value = 15.;
+    config.detect_overhang_wall.value = false;
+    fixture.material_a.set_config(config);
+    fixture.a->slices.set(ExPolygons{disk}, stInternal);
+    fixture.b->slices.clear();
+    fixture.generate();
+    REQUIRE_FALSE(fixture.a->perimeters.empty());
+
+    FillConcentric fill;
+    FillParams params;
+    params.density = 1.f;
+    params.dont_adjust = false;
+    params.pattern = ipConcentric;
+    params.use_arachne = true;
+    params.extrusion_role = erSolidInfill;
+    params.flow = flow;
+    params.layer_height = flow.height();
+    params.config = &config;
+    fill.print_config = &fixture.print_config;
+    fill.print_object_config = &fixture.object_config;
+    fill.angle = 0.;
+    fill.layer_id = 1;
+    fill.spacing = flow.spacing();
+    fill.bounding_box = get_extents(disk);
+    for (const double gap : {0., 0.1}) {
+        fill.loop_clipping = scaled<coord_t>(gap * nozzle);
+        ExtrusionEntityCollection emitted;
+        for (const auto &island : fixture.a->fill_surfaces.surfaces) {
+            const Surface surface(stInternalSolid, island.expolygon);
+            fill.no_overlap_expolygons = intersection_ex(fixture.a->fill_no_overlap_expolygons, ExPolygons{island.expolygon});
+            fill.fill_surface_extrusion(&surface, params, emitted.entities);
+        }
+        Polygons footprints = fixture.a->perimeters.polygons_covered_by_width();
+        emitted.polygons_covered_by_width(footprints, 0.f);
+        const auto covered = union_ex(footprints);
+        CAPTURE(radius, nozzle, gap);
+        CHECK(std::any_of(covered.begin(), covered.end(), [&](const ExPolygon &area) {
+            return area.contains(Point::new_scale(dx, dy));
+        }));
+        CHECK(offset_ex(diff_ex(ExPolygons{disk}, covered), -0.3 * spacing).empty());
+        CHECK(diff_ex(emitted.polygons_covered_by_width(), ExPolygons{disk}).empty());
+    }
+}
+
+TEST_CASE("A wall-less strip stays eligible for solid fill with extra overhang walls", "[UnprintedIslands][VoxelToolpaths]")
+{
+    IslandFixture fixture(0.04);
+    fixture.object_config.min_length_factor.value = 25.;
+    auto config = fixture.material_b.config();
+    config.top_shell_layers.value = config.bottom_shell_layers.value = 0;
+    config.wall_loops.value = 1;
+    config.dense_infill_from_walls.value = true;
+    config.detect_overhang_wall.value = true;
+    config.extra_perimeters_on_overhangs.value = true;
+    fixture.material_b.set_config(config);
+    fixture.a->slices.clear();
+    // The lower square starts at x=0. Half of this narrow strip overhangs.
+    const ExPolygons strip{ExPolygon(Polygon::new_scale({{-1,1},{1,1},{1,1.19},{-1,1.19}}))};
+    fixture.b->slices.set(strip, stInternal);
+    fixture.generate();
+    CHECK(fixture.b->perimeters.empty());
+    CHECK_FALSE(fixture.b->fill_surfaces.empty());
+    CHECK(fixture.b->unprinted_islands.empty());
 }

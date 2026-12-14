@@ -12,12 +12,14 @@ namespace Slic3r { class Point; }
 namespace Slic3r {
 
 std::vector<Arachne::VariableWidthLines> circular_fill_loops(const Polygons &outline, coord_t spacing, coord_t min_width);
+void concentric_fill_paths(const Polygons &outline, const FillParams &params, coord_t spacing, coord_t seam_gap, ThickPolylines &paths);
 void clip_concentric_loop(ThickPolyline &line, coord_t seam_gap);
 
 class FillConcentric : public Fill
 {
 public:
     ~FillConcentric() override = default;
+    ThickPolylines fill_surface_arachne(const Surface *surface, const FillParams &params) override;
     bool is_self_crossing() override { return false; }
 
 protected:

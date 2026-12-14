@@ -617,142 +617,66 @@ void PrintObject::make_perimeters()
 
     BOOST_LOG_TRIVIAL(debug) << "Generating perimeters in parallel - start";
     const size_t total_layers = m_layers.size();
-    std::atomic<size_t> completed_layers{0};
-    std::vector<std::atomic<long long>> active_since(total_layers);
-    for (auto &value : active_since)
-        value.store(-1);
-
-    const auto walls_started = std::chrono::steady_clock::now();
-    m_print->set_status(15, (boost::format(L("Generating walls: 0/%1% layers")) % total_layers).str());
-
-    auto wall_job = std::async(std::launch::async, [&, this] {
-        tbb::parallel_for(tbb::blocked_range<size_t>(0, total_layers),
-            [&, this](const tbb::blocked_range<size_t> &range) {
-                for (size_t i = range.begin(); i < range.end(); ++i) {
-                    m_print->throw_if_canceled();
-                    const auto now = std::chrono::steady_clock::now();
-                    active_since[i].store(std::chrono::duration_cast<std::chrono::milliseconds>(now - walls_started).count());
-                    m_layers[i]->make_perimeters(recover_islands);
-                    active_since[i].store(-1);
-                    ++completed_layers;
-                }
+    // Keep callbacks on the slicing thread. Report the slowest active layer
+    // even when a single expensive layer is holding up the whole pass.
+    const auto run_layers = [&](const std::string &stage, size_t count, auto layer_id, auto process) {
+        if (count == 0)
+            return;
+        using Clock = std::chrono::steady_clock;
+        const auto start = Clock::now();
+        const auto elapsed = [&] { return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count(); };
+        std::atomic<size_t> completed{0};
+        std::vector<std::atomic<long long>> active(count);
+        for (auto &t : active)
+            t.store(-1);
+        m_print->set_status(15, stage);
+        auto job = std::async(std::launch::async, [&] {
+            tbb::parallel_for(size_t(0), count, [&](size_t i) {
+                m_print->throw_if_canceled();
+                active[i].store(elapsed());
+                process(layer_id(i));
+                active[i].store(-1);
+                ++completed;
             });
-    });
-
-    while (wall_job.wait_for(std::chrono::milliseconds(500)) != std::future_status::ready) {
-        const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
-            std::chrono::steady_clock::now() - walls_started).count();
-
-        size_t active = 0, slowest = total_layers;
-        long long earliest = std::numeric_limits<long long>::max();
-        for (size_t i = 0; i < total_layers; ++i) {
-            const auto start = active_since[i].load();
-            if (start >= 0) {
-                ++active;
-                if (start < earliest) {
-                    earliest = start;
+        });
+        while (job.wait_for(std::chrono::milliseconds(500)) != std::future_status::ready) {
+            const auto now = elapsed();
+            long long earliest = now;
+            size_t slowest = count;
+            for (size_t i = 0; i < count; ++i) {
+                const auto t = active[i].load();
+                if (t >= 0 && t <= earliest) {
+                    earliest = t;
                     slowest = i;
                 }
             }
-        }
-
-        std::string message = (boost::format(L("Generating walls: %1%/%2% layers, %3% s elapsed, %4% active"))
-            % completed_layers.load() % total_layers % elapsed % active).str();
-
-        if (slowest != total_layers)
-            message += (boost::format(L("; longest-running layer %1% (%2% s)"))
-                % (slowest + 1) % (elapsed - earliest / 1000)).str();
-
-        m_print->set_status(15, message);
-    }
-
-    wall_job.get();
-    m_print->throw_if_canceled();
-    BOOST_LOG_TRIVIAL(debug) << "Generating perimeters in parallel - end";
-
-    if (recover_islands) {
-        m_print->set_status(15, L("Checking unprintable material islands"));
-
-        std::vector<unsigned char> dirty(total_layers, false);
-        std::vector<unsigned char> changed_layers(total_layers, false);
-        std::atomic<size_t> checked_layers{0};
-
-        m_print->set_status(15, (boost::format(L("Checking material islands: 0/%1% layers")) % total_layers).str());
-
-        std::vector<std::atomic<int>> layer_state(total_layers);
-        for (auto &state : layer_state)
-            state.store(0);
-        auto check_job = std::async(std::launch::async, [&, this] {
-            tbb::parallel_for(tbb::blocked_range<size_t>(0, total_layers),
-                [&, this](const tbb::blocked_range<size_t> &range) {
-                    for (size_t i = range.begin(); i < range.end(); ++i) {
-                        m_print->throw_if_canceled();
-                        layer_state[i].store(1);
-                        changed_layers[i] = m_layers[i]->reassign_unprinted_islands();
-                        layer_state[i].store(2);
-                        ++checked_layers;
-                    }
-                });
-        });
-
-        while (check_job.wait_for(std::chrono::milliseconds(500)) != std::future_status::ready) {
-            const size_t completed = checked_layers.load();
-            std::string message = (boost::format(L("Checking material islands: %1%/%2% layers"))
-                % completed % total_layers).str();
-
-            if (total_layers - completed <= 8) {
-                std::string unfinished;
-                for (size_t i = 0; i < total_layers; ++i) {
-                    if (layer_state[i].load() != 2) {
-                        if (!unfinished.empty())
-                            unfinished += ", ";
-                        unfinished += std::to_string(i + 1);
-                    }
-                }
-                message += " | Unfinished layers: " + unfinished;
-            }
-
+            std::string message = (boost::format(L("%1%: %2%/%3% layers, %4% s elapsed"))
+                % stage % completed.load() % count % (now / 1000)).str();
+            if (slowest < count)
+                message += (boost::format(L("; longest-running layer %1% (%2% s)"))
+                    % (layer_id(slowest) + 1) % ((now - earliest) / 1000)).str();
             m_print->set_status(15, message);
         }
-
-        check_job.get();
-        m_print->set_status(15, (boost::format(L("Checking material islands: %1%/%2% layers"))
-            % total_layers % total_layers).str());
-
-        for (size_t i = 0; i < total_layers; ++i)
-            if (changed_layers[i])
-                for (size_t j = (i == 0 ? 0 : i - 1); j < std::min(total_layers, i + 2); ++j)
-                    dirty[j] = true;
-
+        job.get();
+        m_print->throw_if_canceled();
+    };
+    const auto identity = [](size_t i) { return i; };
+    run_layers(L("Generating walls"), total_layers, identity, [&](size_t i) {
+        m_layers[i]->make_perimeters(recover_islands);
+    });
+    if (recover_islands) {
+        std::vector<unsigned char> changed(total_layers, false);
+        run_layers(L("Checking unprintable material islands"), total_layers, identity, [&](size_t i) {
+            changed[i] = m_layers[i]->reassign_unprinted_islands();
+        });
         std::vector<size_t> regenerate;
         for (size_t i = 0; i < total_layers; ++i)
-            if (dirty[i])
+            if (changed[i] || (i > 0 && changed[i - 1]) || (i + 1 < total_layers && changed[i + 1]))
                 regenerate.push_back(i);
-
-        if (!regenerate.empty()) {
-            std::atomic<size_t> rebuilt{0};
-            const auto regen_started = std::chrono::steady_clock::now();
-
-            auto regen_job = std::async(std::launch::async, [&, this] {
-                tbb::parallel_for(tbb::blocked_range<size_t>(0, regenerate.size()),
-                    [&, this](const tbb::blocked_range<size_t> &range) {
-                        for (size_t k = range.begin(); k < range.end(); ++k) {
-                            m_print->throw_if_canceled();
-                            m_layers[regenerate[k]]->make_perimeters();
-                            ++rebuilt;
-                        }
-                    });
-            });
-
-            while (regen_job.wait_for(std::chrono::milliseconds(500)) != std::future_status::ready) {
-                const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
-                    std::chrono::steady_clock::now() - regen_started).count();
-                m_print->set_status(15, (boost::format(L("Regenerating changed walls: %1%/%2% layers (%3% s elapsed)"))
-                    % rebuilt.load() % regenerate.size() % elapsed).str());
-            }
-            regen_job.get();
-        }
+        run_layers(L("Regenerating changed walls"), regenerate.size(),
+            [&](size_t i) { return regenerate[i]; }, [&](size_t i) { m_layers[i]->make_perimeters(); });
     }
+    BOOST_LOG_TRIVIAL(debug) << "Generating perimeters in parallel - end";
 
     this->set_done(posPerimeters);
 }
@@ -952,23 +876,16 @@ void PrintObject::infill()
         m_print->set_status(35, L("Generating infill toolpath"));
 
         BOOST_LOG_TRIVIAL(debug) << "Filling layers in parallel - start";
-        std::vector<unsigned char> incomplete(m_layers.size(), 0);
         tbb::parallel_for(
             tbb::blocked_range<size_t>(0, m_layers.size()),
-            [this, &incomplete](const tbb::blocked_range<size_t>& range) {
+            [this](const tbb::blocked_range<size_t>& range) {
                 for (size_t layer_idx = range.begin(); layer_idx < range.end(); ++ layer_idx) {
                     m_print->throw_if_canceled();
-                    if (!m_layers[layer_idx]->make_fills(&m_adaptive_fill_octrees, this->m_lightning_generator.get()))
-                        incomplete[layer_idx] = 1;
+                    m_layers[layer_idx]->make_fills(&m_adaptive_fill_octrees, this->m_lightning_generator.get());
                 }
             }
         );
         m_print->throw_if_canceled();
-        const auto first = std::find(incomplete.begin(), incomplete.end(), 1);
-        if (first != incomplete.end())
-            this->active_step_add_warning(PrintStateBase::WarningLevel::NON_CRITICAL,
-                (boost::format(L("Dense infill has unrepaired gaps on %1% layer(s), starting at Z = %2% mm."))
-                 % std::count(first, incomplete.end(), 1) % m_layers[first - incomplete.begin()]->print_z).str());
         BOOST_LOG_TRIVIAL(debug) << "Filling layers in parallel - end";
         /*  we could free memory now, but this would make this step not idempotent
         ### $_->fill_surfaces->clear for map @{$_->regions}, @{$object->layers};
@@ -1859,8 +1776,6 @@ bool PrintObject::invalidate_state_by_config_options(
                    || opt_key == "sparse_infill_smooth_factor"
                    || opt_key == "symmetric_infill_y_axis"
                    || opt_key == "infill_shift_step"
-                   || opt_key == "shifting_rectilinear_phases"
-                   || opt_key == "shifting_rectilinear_zigzag"
                    || opt_key == "sparse_infill_rotate_template"
                    || opt_key == "solid_infill_rotate_template"
                    || opt_key == "lightning_overhang_angle"

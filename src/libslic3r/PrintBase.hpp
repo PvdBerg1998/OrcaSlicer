@@ -621,6 +621,8 @@ protected:
         { return m_state.invalidate_multiple(il.begin(), il.end(), this->cancel_callback()); }
     bool            invalidate_all_steps()
         { return m_state.invalidate_all(this->cancel_callback()); }
+    bool            invalidate_all_steps_without_cancel()
+        { return m_state.invalidate_all([](){}); }
     // invalidate_step() for the background processing thread, about a step it finished itself. It skips the
     // cancel callback, which stops the background processing and so would wait for this very thread.
     bool            invalidate_step_from_worker(PrintStepEnum step)

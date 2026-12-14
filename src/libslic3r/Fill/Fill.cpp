@@ -34,10 +34,8 @@
 #include "FillAdaptive.hpp"
 #include "FillRectilinear.hpp"
 #include "FillLightning.hpp"
-#include "FillConcentricInternal.hpp"
 #include "FillTpmsD.hpp"
 #include "FillTpmsFK.hpp"
-#include "FillConcentric.hpp"
 #include "libslic3r/Flow.hpp"
 #include "libslic3r/Point.hpp"
 #include "libslic3r/Line.hpp"
@@ -314,8 +312,6 @@ struct SurfaceFillParams
 
     // For Gyroid: when true, use the parameterized "optimized" wave.
     bool gyroid_optimized = false;
-    int shifting_rectilinear_phases = 10;
-    bool shifting_rectilinear_zigzag = false;
 
     // For TPMS: grade the density from the surface to the interior of the object.
     AdaptiveInfillMode     adaptive_infill_mode          = AdaptiveInfillMode::Disabled;
@@ -365,8 +361,6 @@ struct SurfaceFillParams
 		RETURN_COMPARE_NON_EQUAL(skin_infill_depth);
         RETURN_COMPARE_NON_EQUAL(infill_overhang_angle);
 		RETURN_COMPARE_NON_EQUAL(gyroid_optimized);
-        RETURN_COMPARE_NON_EQUAL(shifting_rectilinear_phases);
-        RETURN_COMPARE_NON_EQUAL(shifting_rectilinear_zigzag);
 		RETURN_COMPARE_NON_EQUAL(adaptive_infill_mode);
 		RETURN_COMPARE_NON_EQUAL(adaptive_infill_interior_density);
 		RETURN_COMPARE_NON_EQUAL(adaptive_infill_gradient);
@@ -404,8 +398,6 @@ struct SurfaceFillParams
                 this->center_of_surface_pattern == rhs.center_of_surface_pattern &&
                 this->separated_infills       == rhs.separated_infills &&
                 this->gyroid_optimized        == rhs.gyroid_optimized        &&
-                this->shifting_rectilinear_phases == rhs.shifting_rectilinear_phases &&
-                this->shifting_rectilinear_zigzag == rhs.shifting_rectilinear_zigzag &&
                 this->adaptive_infill_mode           == rhs.adaptive_infill_mode           &&
                 this->adaptive_infill_interior_density   == rhs.adaptive_infill_interior_density   &&
                 this->adaptive_infill_gradient  == rhs.adaptive_infill_gradient  &&
@@ -1043,10 +1035,6 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
                 // Stored on SurfaceFillParams; copied to FillParams during conversion.
                 params.gyroid_optimized = (params.pattern == ipGyroid) && region_config.gyroid_optimized && !adaptive_infill_mode;
 
-                // Keep modifier regions with different phase schedules in separate fill groups.
-                const bool shifting = params.pattern == ipShiftingRectilinear;
-                params.shifting_rectilinear_phases = shifting ? region_config.shifting_rectilinear_phases.value : 10;
-                params.shifting_rectilinear_zigzag = shifting && region_config.shifting_rectilinear_zigzag.value;
                 if (params.extrusion_role == erInternalInfill) {
                     params.angle = calculate_infill_rotation_angle(layer.object(), layer.id(), region_config.infill_direction.value,
                                                                    region_config.sparse_infill_rotate_template.value);
@@ -1063,7 +1051,7 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
                         params.angle = Geometry::deg2rad(top_layer_direction_set ? region_config.top_layer_direction.value : region_config.bottom_layer_direction.value);
                         params.fixed_angle = true;
                     } else {
-                        if (params.pattern == ipGoldenAngle || params.pattern == ipShiftingRectilinear) {
+                        if (params.pattern == ipGoldenAngle) {
                             // The selected pattern supplies its own layer rotation sequence.
                             params.angle = Geometry::deg2rad(region_config.solid_infill_direction.value);
                             params.fixed_angle = true;
@@ -1374,7 +1362,7 @@ void export_group_fills_to_svg(const char *path, const std::vector<SurfaceFill> 
 #endif
 
 // friend to Layer
-bool Layer::make_fills(const FillAdaptive::RegionOctrees* fill_octrees, FillLightning::Generator* lightning_generator)
+void Layer::make_fills(const FillAdaptive::RegionOctrees* fill_octrees, FillLightning::Generator* lightning_generator)
 {
 	for (LayerRegion *layerm : m_regions)
 		layerm->fills.clear();
@@ -1411,17 +1399,7 @@ bool Layer::make_fills(const FillAdaptive::RegionOctrees* fill_octrees, FillLigh
         f->adaptive_infill_field   = this->object()->adaptive_infill_field(surface_fill.params.adaptive_infill_mode);
         f->print_config        = &this->object()->print()->config();
         f->print_object_config = &this->object()->config();
-		if (surface_fill.params.pattern == ipConcentricInternal) {
-            FillConcentricInternal *fill_concentric = dynamic_cast<FillConcentricInternal *>(f.get());
-            assert(fill_concentric != nullptr);
-            fill_concentric->print_config        = &this->object()->print()->config();
-            fill_concentric->print_object_config = &this->object()->config();
-        } else if (surface_fill.params.pattern == ipConcentric) {
-            FillConcentric *fill_concentric = dynamic_cast<FillConcentric *>(f.get());
-            assert(fill_concentric != nullptr);
-            fill_concentric->print_config = &this->object()->print()->config();
-            fill_concentric->print_object_config = &this->object()->config();
-        } else if (surface_fill.params.pattern == ipLightning)
+        if (surface_fill.params.pattern == ipLightning)
             dynamic_cast<FillLightning::Filler*>(f.get())->generator = lightning_generator;
         // calculate flow spacing for infill pattern generation
         bool using_internal_flow = ! surface_fill.surface.is_solid() && ! surface_fill.params.bridge;
@@ -1458,8 +1436,6 @@ bool Layer::make_fills(const FillAdaptive::RegionOctrees* fill_octrees, FillLigh
         params.lateral_lattice_angle_2   = surface_fill.params.lateral_lattice_angle_2;
         params.infill_overhang_angle   = surface_fill.params.infill_overhang_angle;
         params.gyroid_optimized          = surface_fill.params.gyroid_optimized;
-        params.shifting_rectilinear_phases = surface_fill.params.shifting_rectilinear_phases;
-        params.shifting_rectilinear_zigzag = surface_fill.params.shifting_rectilinear_zigzag;
         params.adaptive_infill_mode             = surface_fill.params.adaptive_infill_mode;
         params.adaptive_infill_interior_density     = float(0.01 * surface_fill.params.adaptive_infill_interior_density);
         params.adaptive_infill_gradient    = surface_fill.params.adaptive_infill_gradient;
@@ -1543,10 +1519,7 @@ bool Layer::make_fills(const FillAdaptive::RegionOctrees* fill_octrees, FillLigh
                 if (f->layer_id > 0 && f->layer_id <= elefant_layers)
                     params.density = 1.0f - (1.0f - elefant_density) * (elefant_layers - (f->layer_id - 1)) / elefant_layers; // Reverse calculation - The higher layer number means the higher density. Counting starts from the second layer.
             }
-            // make fill
-			f->fill_surface_extrusion(&surface_fill.surface,
-				params,
-				m_regions[surface_fill.region_id]->fills.entities);
+            f->fill_surface_extrusion(&surface_fill.surface, params, layerm->fills.entities);
 		}
     }
 
@@ -1561,34 +1534,11 @@ bool Layer::make_fills(const FillAdaptive::RegionOctrees* fill_octrees, FillLigh
 	        collection.entities.push_back(thin_fill->clone());
 	    }
 
-    // Audit fully dense regions using wall coverage against the material slices, even when
-    // perimeter generation returned no fill surface. Compatible regions may share walls.
-    bool coverage_complete = true;
-    const auto wants_coverage = [](const LayerRegion *region) {
-        const auto &cfg = region->region().config();
-        return !region->slices.empty() && uses_dense_wall_coverage(cfg) && !cfg.infill_combination.value;
-    };
-    if (object()->config().wall_generator.value == PerimeterGeneratorType::Arachne &&
-        !object()->print()->config().spiral_mode && std::any_of(m_regions.begin(), m_regions.end(), wants_coverage)) {
-        Polygons footprints;
-        for (const LayerRegion *region : m_regions) {
-            region->perimeters.polygons_covered_by_width(footprints, 0.f);
-            region->fills.polygons_covered_by_width(footprints, 0.f);
-        }
-        const ExPolygons covered = union_ex(footprints);
-        for (LayerRegion *region : m_regions)
-            if (wants_coverage(region) &&
-                !FillConcentricInternal::fill_uncovered(to_expolygons(region->slices.surfaces), covered,
-                                                       region->flow(frSolidInfill), region->fills.entities))
-                coverage_complete = false;
-    }
-
 #ifndef NDEBUG
 	for (LayerRegion *layerm : m_regions)
 	    for (size_t i = 0; i < layerm->fills.entities.size(); ++ i)
     	    assert(dynamic_cast<ExtrusionEntityCollection*>(layerm->fills.entities[i]) != nullptr);
 #endif
-    return coverage_complete;
 }
 /**
  * Generate sparse-infill polylines for anchoring/analysis purposes.
@@ -1706,8 +1656,6 @@ Polylines Layer::generate_sparse_infill_polylines_for_anchoring(const FillAdapti
         params.infill_overhang_angle   = surface_fill.params.infill_overhang_angle;
         params.multiline         = surface_fill.params.multiline;
         params.gyroid_optimized          = surface_fill.params.gyroid_optimized;
-        params.shifting_rectilinear_phases = surface_fill.params.shifting_rectilinear_phases;
-        params.shifting_rectilinear_zigzag = surface_fill.params.shifting_rectilinear_zigzag;
         params.adaptive_infill_mode             = surface_fill.params.adaptive_infill_mode;
         params.adaptive_infill_interior_density     = float(0.01 * surface_fill.params.adaptive_infill_interior_density);
         params.adaptive_infill_gradient    = surface_fill.params.adaptive_infill_gradient;
