@@ -161,6 +161,14 @@ ThickPolylines Fill::fill_surface_arachne(const Surface* surface, const FillPara
     return thick_polylines_out;
 }
 
+static bool is_wall_derived_solid(const Fill &fill, const Surface &surface, const FillParams &params)
+{
+    return params.extrusion_role == erSolidInfill && params.full_infill() && !surface.is_bridge() &&
+           params.config && uses_dense_wall_coverage(*params.config) && !params.config->infill_combination.value &&
+           fill.print_object_config && fill.print_object_config->wall_generator.value == PerimeterGeneratorType::Arachne &&
+           fill.print_config && !fill.print_config->spiral_mode;
+}
+
 // BBS: this method is used to fill the ExtrusionEntityCollection. It call fill_surface by default
 void Fill::fill_surface_extrusion(const Surface* surface, const FillParams& params, ExtrusionEntitiesPtr& out)
 {
@@ -226,10 +234,7 @@ void Fill::fill_surface_extrusion(const Surface* surface, const FillParams& para
 
         // Orca: run gap fill
         this->_create_gap_fill(surface, params, eec);
-    } else if (params.extrusion_role == erSolidInfill && params.full_infill() && !surface->is_bridge() &&
-               params.config && uses_dense_wall_coverage(*params.config) && !params.config->infill_combination.value &&
-               print_object_config && print_object_config->wall_generator.value == PerimeterGeneratorType::Arachne &&
-               print_config && !print_config->spiral_mode) {
+    } else if (is_wall_derived_solid(*this, *surface, params)) {
         // Native gap fill needs an existing path. A narrow, disconnected
         // solid surface can fall entirely between two parallel grid lines.
         FillConcentricInternal::fill_empty_surface(no_overlap_expolygons, params, out);
@@ -380,11 +385,14 @@ void Fill::_create_gap_fill(const Surface* surface, const FillParams& params, Ex
         for (size_t i : order2)
             gaps_ex_sorted.emplace_back(std::move(gaps_ex[i]));
 
+        // Relax the angle filter only for voxel steps. On ordinary surfaces an extra
+        // skeleton edge can inflate the width used to prune short gap fills.
+        const bool allow_steps = is_wall_derived_solid(*this, *surface, params);
         ThickPolylines polylines;
         for (ExPolygon& ex : gaps_ex_sorted) {
             //BBS: Use DP simplify to avoid duplicated points and accelerate medial-axis calculation as well.
             ex.douglas_peucker(SCALED_RESOLUTION * 0.1);
-            ex.medial_axis(min, max, &polylines, /*gap_fill=*/true);
+            ex.medial_axis(min, max, &polylines, allow_steps);
         }
 
         if (!polylines.empty() && !is_bridge(params.extrusion_role)) {
