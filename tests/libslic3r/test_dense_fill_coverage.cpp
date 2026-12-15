@@ -176,3 +176,38 @@ TEST_CASE("Batched concentric islands preserve individual path counts and volume
     CHECK(all.items_count() == 400 * one.items_count());
     CHECK(std::abs(all.total_volume() - 400 * one.total_volume()) < 1e-4);
 }
+
+TEST_CASE("Ordinary gap fill preserves the short paths around a square hole", "[Fill][DenseFillCoverage][VoxelToolpaths]")
+{
+    struct GapFill : FillMonotonic { using Fill::_create_gap_fill; } fill;
+    PrintConfig print;
+    PrintObjectConfig object;
+    PrintRegionConfig config;
+    object.gap_fill_target.value = gftEverywhere;
+    object.wall_generator.value = PerimeterGeneratorType::Arachne;
+    config.filter_out_gap_fill.value = 0.;
+    config.sparse_infill_density.value = 100.;
+    config.top_shell_layers.value = config.bottom_shell_layers.value = 0;
+    config.wall_loops.value = 2;
+    config.dense_infill_from_walls.value = true;
+    auto params = solid_params(Flow(.45, .2, .4));
+    params.config = &config;
+    fill.print_config = &print;
+    fill.print_object_config = &object;
+
+    // Residual at a corner of the square hole in TestMesh::cube_with_hole, translated to the origin.
+    const ExPolygon corner(Polygon({{154638,123185},{4954,185186},{4954,51503},{0,15635},{31451,0}}));
+    Surface surface(stInternalSolid, corner);
+    fill.no_overlap_expolygons = {corner};
+    SECTION("Bottom surface") {
+        surface.surface_type = stBottom;
+        params.extrusion_role = erBottomSurface;
+    }
+    SECTION("Ordinary solid infill") { config.dense_infill_from_walls.value = false; }
+    SECTION("Classic walls") { object.wall_generator.value = PerimeterGeneratorType::Classic; }
+    SECTION("Top and bottom shells") { config.top_shell_layers.value = 3; }
+    ExtrusionEntityCollection emitted;
+    fill._create_gap_fill(&surface, params, &emitted);
+    REQUIRE_FALSE(emitted.empty());
+    CHECK(emitted.entities.front()->role() == erGapFill);
+}
